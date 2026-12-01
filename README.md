@@ -105,6 +105,7 @@ src/agentswarm/
   core/engine.py            async queue, durable workers, retries, and cancellation
 tests/test_reliability.py     persistence, retries, leases, and competing engines
 tests/test_reliability_live.py independent worker processes, SQLite recovery, and idempotency
+tests/test_monitoring.py      snapshots, terminal output, event logs, and credential redaction
   providers/base.py         provider interface and normalized result
 examples/basic_execution.py    100 jobs across 30 agents
 examples/live_monitor.py       simulated workload with live terminal monitoring
@@ -119,6 +120,7 @@ tests/run_100_jobs.py          local 100-job resource-management run
 - `Job.deadline` must be timezone-aware and affects deadline/adaptive scheduling strategies.
 - `AgentSwarmConfig.provider_options` is a configuration container and is not currently passed to providers by the engine. Use `Agent.config` and `Agent.credentials` in adapters.
 - Monitoring events use Python's standard logger `agentswarm.monitoring`; applications choose handlers and levels. The terminal dashboard is in-process. There is no HTTP server or web UI; frontends can consume `ExecutionEngine.snapshot()` and `MonitoringHub.subscribe()`.
+- `tests/test_monitoring.py` simulates a provider failure to verify failure metrics and secret redaction. It captures the expected warning in the test, so a normal test run should not print `job.failed` to the PyCharm console.
 - Token and cost safeguards depend on estimates. Actual provider usage is reconciled after execution; estimates that are too low can result in usage exceeding a configured budget. In multi-machine deployments, API quotas and resource limits remain local to each engine unless coordinated by an external shared service.
 
 ## Development

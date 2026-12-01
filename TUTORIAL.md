@@ -285,7 +285,16 @@ finally:
     await asyncio.gather(dashboard, return_exceptions=True)
 ```
 
-For a custom frontend, read `engine.snapshot()` periodically or subscribe to events and refresh snapshots as needed. Metrics and live capacity are process-scoped; a multi-worker dashboard needs an external collector/aggregation layer. There is no built-in HTTP server or web UI. Events use Python's standard `logging` logger `agentswarm.monitoring`, so the application controls log handlers and levels. Monitoring omits job payloads and redacts configured agent credential values from captured error text. Continue to avoid logging authorization headers, prompts, or raw provider responses in adapters. The sample `tests/run_100_jobs.py` separately writes its own console and file records to `tests/run.log`.
+For a custom frontend, read `engine.snapshot()` periodically or subscribe to events and refresh snapshots as needed. Metrics and live capacity are process-scoped; a multi-worker dashboard needs an external collector/aggregation layer. There is no built-in HTTP server or web UI. Events use Python's standard `logging` logger `agentswarm.monitoring`, so the application controls log handlers and levels. For example, configure standard logging at application startup and set this logger's level to choose how much monitoring output to display:
+
+```python
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logging.getLogger("agentswarm.monitoring").setLevel(logging.WARNING)
+```
+
+Monitoring omits job payloads and redacts configured agent credential values from captured error text. Continue to avoid logging authorization headers, prompts, or raw provider responses in adapters. `tests/test_monitoring.py` deliberately simulates a provider failure to verify failure metrics and credential redaction; it captures the expected `WARNING` with `assertLogs`, so a normal test run should not print `job.failed` to the PyCharm console. The sample `tests/run_100_jobs.py` separately writes its own console and file records to `tests/run.log`.
 
 ## 9. Reliability and distributed workers
 
