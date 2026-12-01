@@ -1,8 +1,8 @@
 # AgentSwarm
 
-AgentSwarm is a small, provider-agnostic Python framework for scheduling asynchronous jobs across a set of configured agents. Its core provides agent registration, FIFO and priority queues, pluggable agent selection, bounded concurrent execution, retries, cancellation, health checks, and per-agent resource accounting.
+AgentSwarm is a small, provider-agnostic Python framework for scheduling asynchronous jobs across configured agents. Its core provides agent registration, pluggable scheduling, bounded execution, retry/backoff policies, circuit breakers, cancellation, health checks, resource accounting, and an optional durable queue with worker leases.
 
-The project is an embeddable execution library. It does not include hosted-provider adapters, a built-in tool/function registry, persistent storage, a distributed queue, or a service/API layer. Implement a `BaseProvider` adapter to connect it to an AI API or local model.
+The project is an embeddable execution library. It does not include hosted-provider adapters, a built-in tool/function registry, or a service/API layer. Implement a `BaseProvider` adapter to connect it to an AI API or local model. Durable execution is opt-in through `JobStore`; standard-library SQLite supports restart recovery and competing processes on one host, while the optional PostgreSQL adapter supports workers on multiple machines.
 
 ## Requirements and install
 
@@ -74,6 +74,12 @@ Clients can load an attached CSV path or uploaded text stream with `AgentRegistr
 
 See [TUTORIAL.md](TUTORIAL.md) for the API reference, lifecycle, provider and scheduler extension points, tool-calling guidance, logging, resource behavior, and current limitations.
 
+## Durable and distributed execution
+
+Pass `SQLiteJobStore("agentjobs.sqlite3")` or `PostgresJobStore(connection_factory)` to `ExecutionEngine(..., job_store=...)` to persist submitted jobs, results, retries, idempotency keys, and worker leases. Each engine instance polls and atomically claims ready jobs; expired leases are recovered after a process stops unexpectedly. Configure retry backoff, breaker thresholds, polling, and lease duration through `AgentSwarmConfig`. See [the reliability guide](TUTORIAL.md#9-reliability-and-distributed-workers) for a complete example and storage guarantees.
+
+SQLite is a simple durable option for local and same-host multi-process workers. For workers on separate machines, use the PostgreSQL adapter with a shared database. Do not put a SQLite database on a network share as a production distributed database. Provider calls are at-least-once around crashes and timeouts; pass an idempotency key through to provider APIs that support it. The queue prevents concurrent duplicate claims while a valid lease is held, but cannot make an external side effect exactly-once.
+
 ## Package map
 
 ```text
@@ -84,8 +90,12 @@ src/agentswarm/
   core/job.py               job data and lifecycle transitions
   core/registry.py          thread-safe agent registry
   core/resources.py         capacity, rate, token, health, and cost management
+  core/reliability.py       retry backoff and circuit breakers
+  core/storage.py           JobStore protocol, SQLite, and PostgreSQL stores
   core/schedulers.py        built-in and pluggable scheduling policies
-  core/engine.py            async queue, workers, retries, and cancellation
+  core/engine.py            async queue, durable workers, retries, and cancellation
+tests/test_reliability.py     persistence, retries, leases, and competing engines
+tests/test_reliability_live.py independent worker processes, SQLite recovery, and idempotency
   providers/base.py         provider interface and normalized result
 examples/basic_execution.py    100 jobs across 30 agents
 examples/agents.example.csv    sample agent configuration upload
@@ -94,12 +104,12 @@ tests/run_100_jobs.py          local 100-job resource-management run
 
 ## Current limitations
 
-- The engine does not persist jobs; jobs and metrics live in process memory.
+- Without `job_store`, jobs and metrics remain process-local. SQLite persists jobs but is intended for local/same-host use; use a shared transactional backend for multi-machine workers.
 - `AgentSwarmConfig.default_max_retries` supplies the retry count for jobs that leave `Job.max_retries` unset; set a job-specific value to override it.
 - `Job.deadline` must be timezone-aware and affects deadline/adaptive scheduling strategies.
 - `AgentSwarmConfig.provider_options` is a configuration container and is not currently passed to providers by the engine. Use `Agent.config` and `Agent.credentials` in adapters.
 - There is no built-in engine logger. Applications configure Python's standard `logging`; the sample harness logs to the console and `tests/run.log`.
-- Token and cost safeguards depend on estimates. Actual provider usage is reconciled after execution; estimates that are too low can result in usage exceeding a configured budget.
+- Token and cost safeguards depend on estimates. Actual provider usage is reconciled after execution; estimates that are too low can result in usage exceeding a configured budget. In multi-machine deployments, API quotas and resource limits remain local to each engine unless coordinated by an external shared service.
 
 ## Development
 

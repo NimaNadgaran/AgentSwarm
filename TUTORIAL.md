@@ -1,6 +1,6 @@
 # AgentSwarm Engineer Tutorial
 
-This guide describes the repository as it is implemented today. AgentSwarm is an in-process Python library: applications define agents and provider adapters, submit `Job` objects, then inspect their states and results. It does not make provider-specific API calls on its own.
+This guide describes the repository as it is implemented today. AgentSwarm is an embeddable Python library: applications define agents and provider adapters, submit `Job` objects, then inspect their states and results. Execution can use the default process-local queue or an optional durable `JobStore`. AgentSwarm does not make provider-specific API calls on its own.
 
 ## 1. Set up and run
 
@@ -12,9 +12,12 @@ python -m venv .venv
 python -m pip install -e .
 python examples/basic_execution.py
 python tests/run_100_jobs.py
+python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 The first example executes 100 jobs across 30 agents with a local demo adapter. The test harness executes 100 simple prompts across five local echo agents and logs to `tests/run.log`. It does not make network requests. Its example API environment variables do not activate an API provider.
+
+`tests/test_reliability_live.py` starts two independent worker processes against one temporary SQLite database. It exercises 60 durable submissions, an idempotent duplicate, recovery of an expired worker lease, and concurrent completion. PostgreSQL's adapter is not covered by a live database test unless you configure a PostgreSQL service separately.
 
 ## 2. Architecture and code layout
 
@@ -100,6 +103,7 @@ Job(
 | `cost` | Cost accounted for this job using observed usage or estimate fallback. |
 | `error` | Last provider/engine error message for failed or retrying work. |
 | `created_at`, `started_at`, `finished_at` | UTC lifecycle timestamps; `started_at` marks the first attempt. |
+| `idempotency_key` | Optional caller-stable key; a durable store returns the existing job if the same key is submitted again. |
 
 Valid state transitions are `PENDING -> QUEUED -> RUNNING`; a running job can become `SUCCEEDED`, `FAILED`, `CANCELLED`, or `RETRYING`. Retrying jobs return to `QUEUED`. Success, failure, and cancellation are terminal. `transition_to` checks that transitions are valid, so application code should generally let the engine manage lifecycle state.
 
@@ -116,8 +120,11 @@ Valid state transitions are `PENDING -> QUEUED -> RUNNING`; a running job can be
 | `scheduler_refresh_interval_seconds` | `1.0` | How often adaptive queue priorities are recomputed. |
 | `priority_aging_interval_seconds` | `15.0` | How long an adaptive queued job waits to gain one priority point. |
 | `provider_options` | `{}` | Reserved for adapter configuration; the engine does not currently consume it. |
+| `retry_initial_delay_seconds`, `retry_multiplier`, `retry_max_delay_seconds`, `retry_jitter_ratio` | `0.25`, `2`, `30`, `0.1` | Exponential retry delay settings with bounded delay and jitter. Set jitter to `0` for deterministic timing in tests. |
+| `circuit_breaker_failure_threshold`, `circuit_breaker_reset_seconds` | `5`, `30` | Per-engine/per-agent circuit opens after consecutive call failures, then allows a single half-open probe after the reset interval. |
+| `worker_lease_seconds`, `worker_poll_interval_seconds` | `60`, `0.1` | Durable worker lease heartbeat lifetime and idle queue polling interval. |
 
-`AgentSwarmConfig.from_env()` reads `AGENTSWARM_MAX_CONCURRENCY`, `AGENTSWARM_DEFAULT_MAX_RETRIES`, `AGENTSWARM_SCHEDULER_STRATEGY`, `AGENTSWARM_HEALTH_CHECK_INTERVAL_SECONDS`, `AGENTSWARM_SCHEDULER_REFRESH_INTERVAL_SECONDS`, and `AGENTSWARM_PRIORITY_AGING_INTERVAL_SECONDS`. Explicit constructor arguments are often easier to validate in application configuration. Do not put secrets in environment values that may be logged.
+`AgentSwarmConfig.from_env()` also reads `AGENTSWARM_RETRY_INITIAL_DELAY_SECONDS`, `AGENTSWARM_RETRY_MULTIPLIER`, `AGENTSWARM_RETRY_MAX_DELAY_SECONDS`, `AGENTSWARM_RETRY_JITTER_RATIO`, `AGENTSWARM_CIRCUIT_BREAKER_FAILURE_THRESHOLD`, `AGENTSWARM_CIRCUIT_BREAKER_RESET_SECONDS`, `AGENTSWARM_WORKER_LEASE_SECONDS`, and `AGENTSWARM_WORKER_POLL_INTERVAL_SECONDS`. Explicit constructor arguments are often easier to validate in application configuration. Do not put secrets in environment values that may be logged.
 
 ## Loading agent configurations from CSV
 
@@ -266,7 +273,71 @@ The engine currently does not emit its own log records and has no metrics export
 
 For production adapters, log job ID, provider/model, attempt, duration, request ID, usage, and outcome. Avoid logging credentials, authorization headers, full sensitive prompts, or raw provider responses. Use structured fields or `LoggerAdapter` if the application needs searchable logs. Persist metrics externally if they must survive process exit.
 
-## 9. Practical engineering guidance
+## 9. Reliability and distributed workers
+
+Durable execution is optional. Leave `job_store` unset for the simple in-memory queue. To persist jobs and let separate engine instances compete for work, inject the same store implementation into each engine:
+
+```python
+from agentswarm import (
+    AgentRegistry,
+    AgentSwarmConfig,
+    ExecutionEngine,
+    Job,
+    SQLiteJobStore,
+)
+
+store = SQLiteJobStore("var/agentjobs.sqlite3")
+config = AgentSwarmConfig(
+    max_concurrency=8,
+    default_max_retries=3,
+    scheduler_strategy="priority",
+    retry_initial_delay_seconds=0.5,
+    retry_multiplier=2,
+    retry_max_delay_seconds=20,
+    retry_jitter_ratio=0.15,
+    circuit_breaker_failure_threshold=4,
+    circuit_breaker_reset_seconds=30,
+    worker_lease_seconds=60,
+)
+engine = ExecutionEngine(registry, providers, config, job_store=store)
+
+await engine.start()
+job = await engine.submit(
+    Job(payload={"prompt": "Read this"}, idempotency_key="customer-request-184")
+)
+await engine.join()
+print(engine.get_job(job.id).state, engine.get_job(job.id).result)
+await engine.shutdown()
+```
+
+Restarting an engine with the same store resumes ready jobs. Multiple engine processes using the same transactional store atomically claim jobs with expiring leases and heartbeats; a crashed worker's lease eventually expires and another worker recovers the job. A stable `Job.idempotency_key` deduplicates repeated submissions. The built-in stores are durable: `SQLiteJobStore` uses only the Python standard library and is appropriate for local queues and same-host competing processes. For workers on separate machines, use the built-in PostgreSQL store with a shared database:
+
+```shell
+python -m pip install "agentswarm[postgres]"
+```
+
+```python
+import os
+import psycopg
+from agentswarm import PostgresJobStore
+
+store = PostgresJobStore(
+    lambda: psycopg.connect(os.environ["AGENTSWARM_DATABASE_URL"])
+)
+engine = ExecutionEngine(registry, providers, config, job_store=store)
+```
+
+All workers must use the same database and compatible agent/provider configuration. Do not put a SQLite database on a network share as a production distributed database.
+
+The built-in stores persist JSON-compatible job payloads, config, results, lifecycle state, and retry time. Credentials and provider client objects do not belong in job payloads; load secrets from each worker's secret manager/environment and configure the local agent registry on every worker. Durable distributed queue ordering is implemented for `fifo`, `priority`, and `deadline`; other scheduling strategies currently fall back to FIFO claim order while still selecting agents locally with the configured scheduler. Custom `JobStore` implementations own their distributed ordering policy.
+
+Retries use bounded exponential backoff plus configurable jitter. A job's explicit `max_retries` wins over the engine default. A per-engine/per-agent circuit breaker stops assigning work to an agent after repeated provider failures, allows one probe after its reset interval, and lets scheduler fallback choose another eligible agent. Circuit state and resource counters are local to each engine. If an API quota or agent concurrency limit must be global across machines, the shared backend must also implement shared quota/capacity coordination; SQLite-backed queue leases alone do not create global API quota limits.
+
+The worker lease prevents two live workers from claiming the same job at once. A provider can still complete a side effect and lose its response before the job result is committed; after lease recovery the call may happen again. This is at-least-once execution, not exactly-once delivery. Pass the job's idempotency key to provider APIs that support idempotent requests, and make your provider operation safe to retry. Do not shorten the lease below typical provider call durations unless heartbeat connectivity is reliable. `shutdown(cancel_pending=False)` stops local workers while leaving unfinished durable jobs available for lease-based recovery; call `join()` first when you want to drain work. Explicit job cancellation is persisted.
+
+`RetryPolicy` and `CircuitBreaker` are public components in `agentswarm`; the engine uses settings from `AgentSwarmConfig` by default. A host may use a custom `JobStore` conforming to `put`, `claim`, `save`, `heartbeat`, `get`, `list`, and `cancel`. Claims must be atomic and guarded by a unique lease token; writes by stale lease owners must be rejected.
+
+## 10. Practical engineering guidance
 
 - Keep `provider` names stable and use exactly the same key in the provider mapping.
 - Give capabilities concise, consistent names; requirements are exact set membership, not fuzzy matching.
@@ -279,10 +350,12 @@ For production adapters, log job ID, provider/model, attempt, duration, request 
 - Use `set_agent_available` for planned maintenance; use health checks for service readiness. These are separate signals.
 - Inspect final state for every job. `run()` completes the batch even when individual jobs fail.
 
-## 10. Current scope and limitations
+## 11. Current scope and limitations
 
-- Jobs, registry, health, quotas, and costs are process-local and not persisted or shared across multiple engine instances.
-- There is no distributed queue, multi-process coordination, web service, or TypeScript SDK.
+- Without a `JobStore`, jobs remain in process memory. SQLite supports same-host competing workers; PostgreSQL supports shared multi-machine workers.
+- Resource capacity, health, breaker state, API quotas, and cost accounting remain local to each engine. A distributed deployment requiring hard global limits needs those controls in its shared backend/provider gateway.
+- Execution is at-least-once when a worker crashes after a provider side effect but before saving the result. Use provider-supported idempotency keys for side-effecting calls.
+- There is no built-in Redis store adapter, web service, or TypeScript SDK. PostgreSQL is the built-in shared multi-machine store; other queue/database services require an application-provided `JobStore` implementation.
 - There are no built-in provider integrations or first-class function/tool calling APIs.
 - `Job.deadline` is used by the deadline and adaptive scheduling policies.
 - `AgentSwarmConfig.provider_options` is not currently consumed by `ExecutionEngine`.

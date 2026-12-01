@@ -5,18 +5,21 @@ import heapq
 from itertools import count
 from time import perf_counter
 from typing import Callable, Iterable, Mapping
+from uuid import uuid4
 
 from agentswarm.config import AgentSwarmConfig
 from agentswarm.core.agent import Agent
 from agentswarm.core.job import Job
 from agentswarm.core.registry import AgentRegistry
 from agentswarm.core.resources import ResourceLease, ResourceManager, ResourceSnapshot
+from agentswarm.core.reliability import CircuitBreaker, RetryPolicy
 from agentswarm.core.schedulers import (
     AgentPerformance,
     BaseScheduler,
     create_scheduler,
 )
 from agentswarm.core.states import JobState
+from agentswarm.core.storage import JobStore
 from agentswarm.providers.base import BaseProvider, ProviderResult
 
 
@@ -49,6 +52,8 @@ class ExecutionEngine:
         config: AgentSwarmConfig | None = None,
         *,
         scheduler: BaseScheduler | None = None,
+        job_store: JobStore | None = None,
+        worker_id: str | None = None,
     ) -> None:
         self.registry = registry
         self.providers = dict(providers)
@@ -57,6 +62,24 @@ class ExecutionEngine:
             self.config.scheduler_strategy,
             priority_aging_seconds=self.config.priority_aging_interval_seconds,
         )
+        self.job_store = job_store
+        self.worker_id = worker_id or f"worker-{uuid4()}"
+        self.retry_policy = RetryPolicy(
+            self.config.retry_initial_delay_seconds,
+            self.config.retry_multiplier,
+            self.config.retry_max_delay_seconds,
+            self.config.retry_jitter_ratio,
+        )
+        self._circuit_breakers = {
+            agent.id: CircuitBreaker(
+                self.config.circuit_breaker_failure_threshold,
+                self.config.circuit_breaker_reset_seconds,
+            )
+            for agent in registry.list()
+        }
+        self._job_leases: dict[str, tuple[str, str]] = {}
+        self._lease_heartbeats: dict[str, asyncio.Task[None]] = {}
+        self._persistent_stop = asyncio.Event()
         self.resource_manager = ResourceManager()
         self._queue: _ReprioritizablePriorityQueue = _ReprioritizablePriorityQueue()
         self._sequence = count()
@@ -66,6 +89,7 @@ class ExecutionEngine:
         self._attempted_agents: dict[str, set[str]] = {}
         self._agent_performance: dict[str, AgentPerformance] = {}
         self._provider_tasks: dict[str, asyncio.Task[ProviderResult]] = {}
+        self._retry_tasks: set[asyncio.Task[None]] = set()
         self._workers: list[asyncio.Task[None]] = []
         self._health_task: asyncio.Task[None] | None = None
         self._scheduler_task: asyncio.Task[None] | None = None
@@ -83,7 +107,10 @@ class ExecutionEngine:
             await self.refresh_health()
             self._started = True
             self._workers = [
-                asyncio.create_task(self._worker(), name=f"agentswarm-worker-{index}")
+                asyncio.create_task(
+                    self._persistent_worker(index) if self.job_store is not None else self._worker(),
+                    name=f"agentswarm-worker-{index}",
+                )
                 for index in range(self.config.max_concurrency)
             ]
             self._health_task = asyncio.create_task(
@@ -106,8 +133,16 @@ class ExecutionEngine:
         await self.start()
         if job.max_retries is None:
             job.max_retries = self.config.default_max_retries
-        self._jobs[job.id] = job
         job.transition_to(JobState.QUEUED)
+        if self.job_store is not None:
+            try:
+                stored = await asyncio.to_thread(self.job_store.put, job)
+            except Exception:
+                job.state = JobState.PENDING
+                raise
+            self._jobs[stored.id] = stored
+            return stored
+        self._jobs[job.id] = job
         await self._enqueue(job)
         return job
 
@@ -133,11 +168,38 @@ class ExecutionEngine:
 
     async def join(self) -> None:
         """Wait until all submitted and retried jobs have completed."""
-        await self._queue.join()
+        if self.job_store is not None:
+            while True:
+                current = await asyncio.gather(
+                    *(asyncio.to_thread(self.job_store.get, job_id) for job_id in tuple(self._jobs))
+                )
+                for job in current:
+                    if job is not None:
+                        self._jobs[job.id] = job
+                if all(job is None or job.state.is_terminal for job in current):
+                    return
+                await asyncio.sleep(self.config.worker_poll_interval_seconds)
+        while True:
+            await self._queue.join()
+            pending_retries = tuple(self._retry_tasks)
+            if not pending_retries:
+                return
+            await asyncio.gather(*pending_retries)
 
     async def cancel_job(self, job_id: str) -> bool:
         """Cancel a queued or running job. Return false for unknown or finished jobs."""
         job = self._jobs.get(job_id)
+        if self.job_store is not None:
+            cancelled = await asyncio.to_thread(self.job_store.cancel, job_id)
+            if not cancelled:
+                return False
+            if job is not None and not job.state.is_terminal:
+                job.state = JobState.CANCELLED
+            provider_task = self._provider_tasks.get(job_id)
+            if provider_task is not None:
+                provider_task.cancel()
+            await self.resource_manager.notify_waiters()
+            return True
         if job is None or job.state.is_terminal:
             return False
 
@@ -153,10 +215,15 @@ class ExecutionEngine:
         if self._closed:
             return
         self._closed = True
+        self._persistent_stop.set()
         if not self._started:
             return
 
         if cancel_pending:
+            if self.job_store is not None:
+                await asyncio.gather(
+                    *(asyncio.to_thread(self.job_store.cancel, job.id) for job in self._jobs.values() if not job.state.is_terminal)
+                )
             for job in tuple(self._jobs.values()):
                 if not job.state.is_terminal:
                     job.transition_to(JobState.CANCELLED)
@@ -172,6 +239,10 @@ class ExecutionEngine:
             await asyncio.gather(self._scheduler_task, return_exceptions=True)
             self._scheduler_task = None
         await self.resource_manager.notify_waiters()
+        if self.job_store is not None:
+            await asyncio.gather(*self._workers, return_exceptions=True)
+            self._workers.clear()
+            return
         await self._queue.join()
         for _ in self._workers:
             await self._queue.put((0, next(self._sequence), self._STOP))
@@ -211,6 +282,12 @@ class ExecutionEngine:
 
     def get_job(self, job_id: str) -> Job:
         """Return a submitted job by identifier."""
+        if self.job_store is not None:
+            job = self.job_store.get(job_id)
+            if job is None:
+                raise KeyError(f"unknown job: {job_id}") from None
+            self._jobs[job_id] = job
+            return job
         try:
             return self._jobs[job_id]
         except KeyError:
@@ -218,7 +295,91 @@ class ExecutionEngine:
 
     def list_jobs(self) -> tuple[Job, ...]:
         """Return submitted jobs in submission order."""
+        if self.job_store is not None:
+            jobs = self.job_store.list()
+            self._jobs.update((job.id, job) for job in jobs)
+            return jobs
         return tuple(self._jobs.values())
+
+    async def _persistent_worker(self, index: int) -> None:
+        owner = f"{self.worker_id}:{index}"
+        while not self._persistent_stop.is_set():
+            claim = await asyncio.to_thread(
+                self.job_store.claim,
+                owner,
+                self.config.worker_lease_seconds,
+                self.config.scheduler_strategy,
+            )
+            if claim is None:
+                try:
+                    await asyncio.wait_for(
+                        self._persistent_stop.wait(),
+                        timeout=self.config.worker_poll_interval_seconds,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            claimed, token = claim
+            job = self._jobs.get(claimed.id, claimed)
+            if job is not claimed:
+                _copy_job(claimed, job)
+            self._jobs[job.id] = job
+            self._job_leases[job.id] = (owner, token)
+            heartbeat = asyncio.create_task(
+                self._heartbeat(job.id, owner, token),
+                name=f"agentswarm-lease-{job.id}",
+            )
+            self._lease_heartbeats[job.id] = heartbeat
+            try:
+                latest = await asyncio.to_thread(self.job_store.get, job.id)
+                if latest is None or latest.state.is_terminal:
+                    if latest is not None:
+                        _copy_job(latest, job)
+                    continue
+                if job.state is JobState.RETRYING:
+                    job.transition_to(JobState.QUEUED)
+                if job.state is JobState.QUEUED:
+                    try:
+                        await self._execute(job)
+                    except NoEligibleAgentError as error:
+                        if job.state is JobState.QUEUED:
+                            job.transition_to(JobState.FAILED, error=str(error))
+                    except Exception as error:
+                        if job.state in {JobState.QUEUED, JobState.RUNNING}:
+                            job.transition_to(JobState.FAILED, error=f"{type(error).__name__}: {error}")
+                    if job.state is JobState.FAILED:
+                        await self._persist_job(job)
+            except asyncio.CancelledError:
+                raise
+            finally:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
+                self._lease_heartbeats.pop(job.id, None)
+                self._job_leases.pop(job.id, None)
+
+    async def _heartbeat(self, job_id: str, owner: str, token: str) -> None:
+        interval = max(0.1, self.config.worker_lease_seconds / 3)
+        while True:
+            await asyncio.sleep(interval)
+            alive = await asyncio.to_thread(
+                self.job_store.heartbeat,
+                job_id,
+                owner,
+                token,
+                self.config.worker_lease_seconds,
+            )
+            if not alive:
+                return
+
+    async def _persist_job(self, job: Job, *, available_at: float = 0.0) -> bool:
+        if self.job_store is None:
+            return True
+        lease = self._job_leases.get(job.id)
+        if lease is None:
+            return False
+        return await asyncio.to_thread(
+            self.job_store.save, job, lease[0], lease[1], available_at
+        )
 
     async def _enqueue(self, job: Job) -> None:
         sequence = next(self._sequence)
@@ -250,6 +411,8 @@ class ExecutionEngine:
                             JobState.FAILED,
                             error=f"{type(error).__name__}: {error}",
                         )
+                if self.job_store is not None and job.state.is_terminal:
+                    await self._persist_job(job)
                 if job.state.is_terminal:
                     self._attempted_agents.pop(job.id, None)
             finally:
@@ -264,6 +427,7 @@ class ExecutionEngine:
         job.assigned_agent_id = agent.id
         self._attempted_agents.setdefault(job.id, set()).add(agent.id)
         job.transition_to(JobState.RUNNING)
+        await self._persist_job(job)
         result: ProviderResult | None = None
         attempt_started = perf_counter()
         succeeded = False
@@ -279,6 +443,7 @@ class ExecutionEngine:
             if job.state is JobState.RUNNING:
                 job.transition_to(JobState.SUCCEEDED, result=result)
                 succeeded = True
+                await self._persist_job(job)
         except asyncio.CancelledError:
             cancelled = True
             if job.state is JobState.RUNNING:
@@ -289,16 +454,39 @@ class ExecutionEngine:
                 job.transition_to(JobState.RETRYING, error=message)
                 job.assigned_agent_id = None
                 job.transition_to(JobState.QUEUED)
-                await self._enqueue(job)
+                if self.job_store is None:
+                    retry_task = asyncio.create_task(
+                        self._retry_after_delay(job),
+                        name=f"agentswarm-retry-{job.id}",
+                    )
+                    self._retry_tasks.add(retry_task)
+                    retry_task.add_done_callback(self._retry_tasks.discard)
+                else:
+                    delay = self.retry_policy.delay(job.attempt_count)
+                    import time
+                    await self._persist_job(job, available_at=time.time() + delay)
             elif job.state is JobState.RUNNING:
                 job.transition_to(JobState.FAILED, error=message)
+                await self._persist_job(job)
         finally:
             self._provider_tasks.pop(job.id, None)
             if not cancelled:
                 self._record_agent_attempt(
                     agent.id, perf_counter() - attempt_started, succeeded
                 )
+            breaker = self._circuit_breakers.get(agent.id)
+            if breaker is not None:
+                if succeeded:
+                    breaker.record_success()
+                elif cancelled:
+                    breaker.release_probe()
+                else:
+                    breaker.record_failure()
             await self.resource_manager.release(lease, result)
+
+    async def _retry_after_delay(self, job: Job) -> None:
+        await asyncio.sleep(self.retry_policy.delay(job.attempt_count))
+        await self._enqueue(job)
 
     async def _call_provider(self, job: Job, agent: Agent) -> ProviderResult:
         provider = self.providers[agent.provider]
@@ -328,9 +516,21 @@ class ExecutionEngine:
         ) -> Agent:
             fallback_agents = tuple(agent for agent in available if agent.id not in attempted)
             choices = fallback_agents or available
-            return self.scheduler.select_agent_with_metrics(
-                current_job, choices, active, self._agent_performance
-            )
+            while choices:
+                selected = self.scheduler.select_agent_with_metrics(
+                    current_job, choices, active, self._agent_performance
+                )
+                breaker = self._circuit_breakers.setdefault(
+                    selected.id,
+                    CircuitBreaker(
+                        self.config.circuit_breaker_failure_threshold,
+                        self.config.circuit_breaker_reset_seconds,
+                    ),
+                )
+                if breaker.try_acquire():
+                    return selected
+                choices = tuple(agent for agent in choices if agent.id != selected.id)
+            raise NoEligibleAgentError(f"all eligible agent circuits are open for job {current_job.id}")
 
         return await self.resource_manager.acquire(job, candidates, choose_agent)
 
@@ -378,3 +578,13 @@ class ExecutionEngine:
                 return (new_primary, new_secondary, job)
 
             self._queue.reprioritize(refreshed)
+
+
+def _copy_job(source: Job, target: Job) -> None:
+    for name in (
+        "payload", "id", "priority", "requirements", "deadline", "max_retries",
+        "timeout_seconds", "estimated_tokens", "config", "state", "assigned_agent_id",
+        "attempt_count", "result", "cost", "error", "created_at", "started_at",
+        "finished_at", "idempotency_key",
+    ):
+        setattr(target, name, getattr(source, name))

@@ -27,6 +27,8 @@ from agentswarm.core.schedulers import (
     create_scheduler,
 )
 from agentswarm.core.states import JobState
+from agentswarm.core.reliability import CircuitBreaker, RetryPolicy
+from agentswarm.core.storage import JobStore, PostgresJobStore, SQLiteJobStore
 
 __all__ = [
     "AdaptiveScheduler",
@@ -35,14 +37,17 @@ __all__ = [
     "AgentRegistry",
     "BaseScheduler",
     "CapabilityMatchingScheduler",
+    "CircuitBreaker",
     "DeadlineScheduler",
     "ExecutionEngine",
     "FIFOScheduler",
     "Job",
     "JobState",
+    "JobStore",
     "LeastCostScheduler",
     "LeastLoadedScheduler",
     "PerformanceScheduler",
+    "PostgresJobStore",
     "load_agents_csv",
     "NoEligibleAgentError",
     "PriorityScheduler",
@@ -50,6 +55,8 @@ __all__ = [
     "ResourceLimitError",
     "ResourceManager",
     "ResourceSnapshot",
+    "RetryPolicy",
+    "SQLiteJobStore",
     "RoundRobinScheduler",
     "WeightedRoundRobinScheduler",
     "create_scheduler",

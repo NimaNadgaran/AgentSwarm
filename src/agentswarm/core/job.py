@@ -30,6 +30,7 @@ class Job:
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    idempotency_key: str | None = None
 
     def __post_init__(self) -> None:
         if not self.id.strip():
@@ -42,6 +43,8 @@ class Job:
             raise ValueError("estimated_tokens must not be negative")
         if self.deadline is not None and self.deadline.tzinfo is None:
             raise ValueError("deadline must include a timezone")
+        if self.idempotency_key is not None and not self.idempotency_key.strip():
+            raise ValueError("idempotency_key must not be empty")
         self.requirements = frozenset(self.requirements)
 
     def transition_to(
