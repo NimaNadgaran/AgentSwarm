@@ -17,7 +17,7 @@ class Job:
     priority: int = 0
     requirements: frozenset[str] = field(default_factory=frozenset)
     deadline: datetime | None = None
-    max_retries: int = 0
+    max_retries: int | None = None
     timeout_seconds: float | None = None
     estimated_tokens: int | None = None
     config: Mapping[str, Any] = field(default_factory=dict)
@@ -34,7 +34,7 @@ class Job:
     def __post_init__(self) -> None:
         if not self.id.strip():
             raise ValueError("id must not be empty")
-        if self.max_retries < 0:
+        if self.max_retries is not None and self.max_retries < 0:
             raise ValueError("max_retries must not be negative")
         if self.timeout_seconds is not None and self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be greater than 0")
@@ -77,4 +77,8 @@ class Job:
 
     @property
     def can_retry(self) -> bool:
-        return self.attempt_count <= self.max_retries and self.state is JobState.RUNNING
+        return (
+            self.max_retries is not None
+            and self.attempt_count <= self.max_retries
+            and self.state is JobState.RUNNING
+        )

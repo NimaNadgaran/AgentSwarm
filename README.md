@@ -68,7 +68,7 @@ The harness does not make API calls. Its optional `AGENTSWARM_AGENT_{1..5}_API_K
 
 ## Scheduling and resource controls
 
-Built-in scheduling strategies are `fifo`, `priority`, `round_robin`, `weighted_round_robin`, `least_loaded`, `least_cost`, and `capability`. Select one in code with `AgentSwarmConfig(scheduler_strategy="least_loaded")`, or inject a custom scheduler into the engine. The engine enforces global worker concurrency and each agent's effective concurrency, matches job requirements against agent capabilities, and manages request/token windows, estimated cost, health, and availability. API usage limits are configured on each `Agent`; token-limited work needs a positive `Job.estimated_tokens` estimate.
+Built-in scheduling strategies are `fifo`, `priority`, `deadline`, `round_robin`, `weighted_round_robin`, `least_loaded`, `least_cost`, `performance`, `adaptive`, and `capability`. Select one in code with `AgentSwarmConfig(scheduler_strategy="adaptive")`, or inject a custom scheduler into the engine. The adaptive strategy combines deadline urgency, priority aging, agent weight, current load, configured price, and observed latency/reliability. When retries are enabled, failed jobs try an untried eligible agent first. The engine enforces global worker concurrency and each agent's effective concurrency, matches job requirements against agent capabilities, and manages request/token windows, estimated cost, health, and availability. API usage limits are configured on each `Agent`; token-limited work needs a positive `Job.estimated_tokens` estimate.
 
 Clients can load an attached CSV path or uploaded text stream with `AgentRegistry.register_csv(...)`; the loader validates the complete file before registering any agents. See [the example CSV](examples/agents.example.csv) and the CSV reference in [TUTORIAL.md](TUTORIAL.md#loading-agent-configurations-from-csv). CSV values populate agent settings and credentials; an installed provider adapter is still required for each `provider` value.
 
@@ -95,12 +95,12 @@ tests/run_100_jobs.py          local 100-job resource-management run
 ## Current limitations
 
 - The engine does not persist jobs; jobs and metrics live in process memory.
-- `AgentSwarmConfig.default_max_retries` is configurable, but job retry behavior currently comes from each `Job.max_retries` value (default `0`). Set it on jobs when retrying is required.
-- `Job.deadline` is stored and validated as timezone-aware, but scheduling does not enforce it yet.
+- `AgentSwarmConfig.default_max_retries` supplies the retry count for jobs that leave `Job.max_retries` unset; set a job-specific value to override it.
+- `Job.deadline` must be timezone-aware and affects deadline/adaptive scheduling strategies.
 - `AgentSwarmConfig.provider_options` is a configuration container and is not currently passed to providers by the engine. Use `Agent.config` and `Agent.credentials` in adapters.
 - There is no built-in engine logger. Applications configure Python's standard `logging`; the sample harness logs to the console and `tests/run.log`.
 - Token and cost safeguards depend on estimates. Actual provider usage is reconciled after execution; estimates that are too low can result in usage exceeding a configured budget.
 
 ## Development
 
-Run tests with `python -m pytest` when a test suite is added or available. Project configuration is in `pyproject.toml`; runtime dependencies are intentionally empty.
+Run the standard-library test suite from the repository root with `python -m unittest discover -s tests -p "test_*.py"`. Project configuration is in `pyproject.toml`; runtime dependencies are intentionally empty.

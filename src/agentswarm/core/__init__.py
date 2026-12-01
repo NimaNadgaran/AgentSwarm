@@ -12,28 +12,37 @@ from agentswarm.core.resources import (
     ResourceSnapshot,
 )
 from agentswarm.core.schedulers import (
+    AdaptiveScheduler,
+    AgentPerformance,
     BaseScheduler,
     CapabilityMatchingScheduler,
+    DeadlineScheduler,
     FIFOScheduler,
     LeastCostScheduler,
     LeastLoadedScheduler,
+    PerformanceScheduler,
     PriorityScheduler,
     RoundRobinScheduler,
     WeightedRoundRobinScheduler,
+    create_scheduler,
 )
 from agentswarm.core.states import JobState
 
 __all__ = [
+    "AdaptiveScheduler",
     "Agent",
+    "AgentPerformance",
     "AgentRegistry",
     "BaseScheduler",
     "CapabilityMatchingScheduler",
+    "DeadlineScheduler",
     "ExecutionEngine",
     "FIFOScheduler",
     "Job",
     "JobState",
     "LeastCostScheduler",
     "LeastLoadedScheduler",
+    "PerformanceScheduler",
     "load_agents_csv",
     "NoEligibleAgentError",
     "PriorityScheduler",
@@ -43,4 +52,5 @@ __all__ = [
     "ResourceSnapshot",
     "RoundRobinScheduler",
     "WeightedRoundRobinScheduler",
+    "create_scheduler",
 ]

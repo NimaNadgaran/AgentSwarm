@@ -1,21 +1,40 @@
 """Asynchronous job queue and execution engine."""
 
 import asyncio
+import heapq
 from itertools import count
-from typing import Iterable, Mapping
+from time import perf_counter
+from typing import Callable, Iterable, Mapping
 
 from agentswarm.config import AgentSwarmConfig
 from agentswarm.core.agent import Agent
 from agentswarm.core.job import Job
 from agentswarm.core.registry import AgentRegistry
 from agentswarm.core.resources import ResourceLease, ResourceManager, ResourceSnapshot
-from agentswarm.core.schedulers import BaseScheduler, create_scheduler
+from agentswarm.core.schedulers import (
+    AgentPerformance,
+    BaseScheduler,
+    create_scheduler,
+)
 from agentswarm.core.states import JobState
 from agentswarm.providers.base import BaseProvider, ProviderResult
 
 
 class NoEligibleAgentError(RuntimeError):
     """Raised when no registered provider can satisfy a job."""
+
+
+class _ReprioritizablePriorityQueue(asyncio.PriorityQueue):
+    """Priority queue that can refresh keys without changing join accounting."""
+
+    def reprioritize(
+        self,
+        key_for: Callable[
+            [tuple[int, int, Job | object]], tuple[int, int, Job | object]
+        ],
+    ) -> None:
+        self._queue[:] = [key_for(item) for item in self._queue]
+        heapq.heapify(self._queue)
 
 
 class ExecutionEngine:
@@ -34,16 +53,22 @@ class ExecutionEngine:
         self.registry = registry
         self.providers = dict(providers)
         self.config = config or AgentSwarmConfig()
-        self.scheduler = scheduler or create_scheduler(self.config.scheduler_strategy)
-        self.resource_manager = ResourceManager()
-        self._queue: asyncio.PriorityQueue[tuple[int, int, Job | object]] = (
-            asyncio.PriorityQueue()
+        self.scheduler = scheduler or create_scheduler(
+            self.config.scheduler_strategy,
+            priority_aging_seconds=self.config.priority_aging_interval_seconds,
         )
+        self.resource_manager = ResourceManager()
+        self._queue: _ReprioritizablePriorityQueue = _ReprioritizablePriorityQueue()
         self._sequence = count()
         self._jobs: dict[str, Job] = {}
+        self._enqueued_at: dict[str, float] = {}
+        self._queue_sequences: dict[str, int] = {}
+        self._attempted_agents: dict[str, set[str]] = {}
+        self._agent_performance: dict[str, AgentPerformance] = {}
         self._provider_tasks: dict[str, asyncio.Task[ProviderResult]] = {}
         self._workers: list[asyncio.Task[None]] = []
         self._health_task: asyncio.Task[None] | None = None
+        self._scheduler_task: asyncio.Task[None] | None = None
         self._start_lock = asyncio.Lock()
         self._started = False
         self._closed = False
@@ -64,6 +89,10 @@ class ExecutionEngine:
             self._health_task = asyncio.create_task(
                 self._health_loop(), name="agentswarm-health-check"
             )
+            if self.scheduler.needs_queue_refresh:
+                self._scheduler_task = asyncio.create_task(
+                    self._scheduler_loop(), name="agentswarm-scheduler-refresh"
+                )
 
     async def submit(self, job: Job) -> Job:
         """Add a pending job to the priority queue."""
@@ -75,6 +104,8 @@ class ExecutionEngine:
             raise ValueError(f"job already submitted: {job.id}")
 
         await self.start()
+        if job.max_retries is None:
+            job.max_retries = self.config.default_max_retries
         self._jobs[job.id] = job
         job.transition_to(JobState.QUEUED)
         await self._enqueue(job)
@@ -136,6 +167,10 @@ class ExecutionEngine:
             self._health_task.cancel()
             await asyncio.gather(self._health_task, return_exceptions=True)
             self._health_task = None
+        if self._scheduler_task is not None:
+            self._scheduler_task.cancel()
+            await asyncio.gather(self._scheduler_task, return_exceptions=True)
+            self._scheduler_task = None
         await self.resource_manager.notify_waiters()
         await self._queue.join()
         for _ in self._workers:
@@ -187,7 +222,10 @@ class ExecutionEngine:
 
     async def _enqueue(self, job: Job) -> None:
         sequence = next(self._sequence)
-        primary, secondary = self.scheduler.queue_key(job, sequence)
+        now = asyncio.get_running_loop().time()
+        self._enqueued_at[job.id] = now
+        self._queue_sequences[job.id] = sequence
+        primary, secondary = self.scheduler.queue_key_at(job, sequence, now, now)
         await self._queue.put((primary, secondary, job))
 
     async def _worker(self) -> None:
@@ -197,6 +235,8 @@ class ExecutionEngine:
                 if item is self._STOP:
                     return
                 job = item
+                self._enqueued_at.pop(job.id, None)
+                self._queue_sequences.pop(job.id, None)
                 if job.state is not JobState.QUEUED:
                     continue
                 try:
@@ -210,6 +250,8 @@ class ExecutionEngine:
                             JobState.FAILED,
                             error=f"{type(error).__name__}: {error}",
                         )
+                if job.state.is_terminal:
+                    self._attempted_agents.pop(job.id, None)
             finally:
                 self._queue.task_done()
 
@@ -220,8 +262,12 @@ class ExecutionEngine:
         agent, lease = reservation
 
         job.assigned_agent_id = agent.id
+        self._attempted_agents.setdefault(job.id, set()).add(agent.id)
         job.transition_to(JobState.RUNNING)
         result: ProviderResult | None = None
+        attempt_started = perf_counter()
+        succeeded = False
+        cancelled = False
         task = asyncio.create_task(
             self._call_provider(job, agent), name=f"agentswarm-job-{job.id}"
         )
@@ -232,7 +278,9 @@ class ExecutionEngine:
                 raise TypeError("provider execute() must return ProviderResult")
             if job.state is JobState.RUNNING:
                 job.transition_to(JobState.SUCCEEDED, result=result)
+                succeeded = True
         except asyncio.CancelledError:
+            cancelled = True
             if job.state is JobState.RUNNING:
                 job.transition_to(JobState.CANCELLED)
         except Exception as error:
@@ -246,6 +294,10 @@ class ExecutionEngine:
                 job.transition_to(JobState.FAILED, error=message)
         finally:
             self._provider_tasks.pop(job.id, None)
+            if not cancelled:
+                self._record_agent_attempt(
+                    agent.id, perf_counter() - attempt_started, succeeded
+                )
             await self.resource_manager.release(lease, result)
 
     async def _call_provider(self, job: Job, agent: Agent) -> ProviderResult:
@@ -267,8 +319,31 @@ class ExecutionEngine:
             raise NoEligibleAgentError(
                 f"no registered provider can satisfy job {job.id} requirements"
             )
-        return await self.resource_manager.acquire(
-            job, candidates, self.scheduler.select_agent
+        attempted = self._attempted_agents.get(job.id, set())
+
+        def choose_agent(
+            current_job: Job,
+            available: tuple[Agent, ...],
+            active: Mapping[str, int],
+        ) -> Agent:
+            fallback_agents = tuple(agent for agent in available if agent.id not in attempted)
+            choices = fallback_agents or available
+            return self.scheduler.select_agent_with_metrics(
+                current_job, choices, active, self._agent_performance
+            )
+
+        return await self.resource_manager.acquire(job, candidates, choose_agent)
+
+    def _record_agent_attempt(self, agent_id: str, latency: float, succeeded: bool) -> None:
+        previous = self._agent_performance.get(agent_id, AgentPerformance())
+        attempts = previous.attempts + 1
+        average_latency = (
+            previous.average_latency_seconds * previous.attempts + latency
+        ) / attempts
+        self._agent_performance[agent_id] = AgentPerformance(
+            attempts=attempts,
+            successes=previous.successes + int(succeeded),
+            average_latency_seconds=average_latency,
         )
 
     async def _check_agent_health(self, agent: Agent) -> bool:
@@ -284,3 +359,22 @@ class ExecutionEngine:
         while True:
             await asyncio.sleep(self.config.health_check_interval_seconds)
             await self.refresh_health()
+
+    async def _scheduler_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self.config.scheduler_refresh_interval_seconds)
+            now = asyncio.get_running_loop().time()
+
+            def refreshed(item: tuple[int, int, Job | object]) -> tuple[int, int, Job | object]:
+                primary, secondary, queued = item
+                if queued is self._STOP:
+                    return item
+                job = queued
+                enqueued_at = self._enqueued_at.get(job.id, now)
+                sequence = self._queue_sequences.get(job.id, secondary)
+                new_primary, new_secondary = self.scheduler.queue_key_at(
+                    job, sequence, enqueued_at, now
+                )
+                return (new_primary, new_secondary, job)
+
+            self._queue.reprioritize(refreshed)

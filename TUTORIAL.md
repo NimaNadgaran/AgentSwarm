@@ -88,8 +88,8 @@ Job(
 | `id` | Generated UUID, or caller-supplied unique identifier. IDs must be unique within an engine. |
 | `priority` | Integer used by the priority scheduler; larger values run first. |
 | `requirements` | Capabilities that must be a subset of an eligible agent's capabilities. |
-| `deadline` | Optional timezone-aware datetime. Stored, but not currently enforced by the scheduler. |
-| `max_retries` | Number of additional provider attempts after the initial attempt. Defaults to `0`. |
+| `deadline` | Optional timezone-aware datetime used by deadline and adaptive scheduling. |
+| `max_retries` | Number of additional provider attempts after the initial attempt. If omitted, the engine uses `AgentSwarmConfig.default_max_retries` (default `2`). |
 | `timeout_seconds` | Optional timeout for an individual provider attempt. |
 | `estimated_tokens` | Token reservation estimate; required and positive for token-limited agents. Use a realistic upper bound. |
 | `config` | Per-job options read by the adapter. |
@@ -110,12 +110,14 @@ Valid state transitions are `PENDING -> QUEUED -> RUNNING`; a running job can be
 | Attribute | Default | Meaning |
 | --- | --- | --- |
 | `max_concurrency` | `16` | Number of engine worker tasks and global upper bound on provider calls. |
-| `default_max_retries` | `2` | Present in config but not currently applied to jobs. Set `Job.max_retries` explicitly. |
+| `default_max_retries` | `2` | Default number of additional attempts for jobs that do not specify `max_retries`. |
 | `scheduler_strategy` | `"fifo"` | Name of a built-in scheduler when no scheduler object is passed. |
 | `health_check_interval_seconds` | `30.0` | Time between background health-check sweeps. |
+| `scheduler_refresh_interval_seconds` | `1.0` | How often adaptive queue priorities are recomputed. |
+| `priority_aging_interval_seconds` | `15.0` | How long an adaptive queued job waits to gain one priority point. |
 | `provider_options` | `{}` | Reserved for adapter configuration; the engine does not currently consume it. |
 
-`AgentSwarmConfig.from_env()` reads `AGENTSWARM_MAX_CONCURRENCY`, `AGENTSWARM_DEFAULT_MAX_RETRIES`, `AGENTSWARM_SCHEDULER_STRATEGY`, and `AGENTSWARM_HEALTH_CHECK_INTERVAL_SECONDS`. Explicit constructor arguments are often easier to validate in application configuration. Do not put secrets in environment values that may be logged.
+`AgentSwarmConfig.from_env()` reads `AGENTSWARM_MAX_CONCURRENCY`, `AGENTSWARM_DEFAULT_MAX_RETRIES`, `AGENTSWARM_SCHEDULER_STRATEGY`, `AGENTSWARM_HEALTH_CHECK_INTERVAL_SECONDS`, `AGENTSWARM_SCHEDULER_REFRESH_INTERVAL_SECONDS`, and `AGENTSWARM_PRIORITY_AGING_INTERVAL_SECONDS`. Explicit constructor arguments are often easier to validate in application configuration. Do not put secrets in environment values that may be logged.
 
 ## Loading agent configurations from CSV
 
@@ -224,10 +226,13 @@ Do not call `run()` when you need to keep accepting work afterward: it shuts dow
 | --- | --- | --- |
 | `fifo` | Submission order | Stable agent ID order. |
 | `priority` | Higher `Job.priority` first; submission order breaks ties. | Stable agent ID order. |
+| `deadline` | Earliest deadline first; jobs without a deadline follow dated jobs. Deadlines affect order but do not expire or cancel jobs. | Stable agent ID order. |
 | `round_robin` | Submission order | Rotates across available agents in stable ID order. |
 | `weighted_round_robin` | Submission order | Uses smooth weighted rotation; agents with larger `Agent.weight` receive proportionally more selections. |
 | `least_loaded` | Submission order | Lowest active/capacity ratio, then active count, then ID. |
 | `least_cost` | Submission order | Lowest configured token price, then least loaded. Unpriced agents are fallback candidates. |
+| `performance` | Submission order | First samples unmeasured agents, then prefers observed reliability, latency, and current load. |
+| `adaptive` | Aging-adjusted priority and deadline urgency; queued keys refresh periodically. | Combines weight, load, configured cost, observed success rate, and latency. |
 | `capability` | Submission order | Among capability-eligible agents, fewest extra capabilities, then load. |
 
 Capability filtering always happens before selection: every `job.requirements` item must be in `agent.capabilities`. The scheduler only chooses among agents with remaining concurrency, health, availability, request, token, and cost capacity.
@@ -239,9 +244,9 @@ config = AgentSwarmConfig(scheduler_strategy="weighted_round_robin")
 engine = ExecutionEngine(registry, providers, config)
 ```
 
-Alternatively, inject a scheduler class instance such as `LeastCostScheduler()` using `ExecutionEngine(..., scheduler=LeastCostScheduler())`. Each engine owns its scheduler instance and its selection state. Queue ordering comes from the selected scheduler's `queue_key`; built-ins other than `priority` retain FIFO job order.
+Alternatively, inject a scheduler class instance such as `LeastCostScheduler()` using `ExecutionEngine(..., scheduler=LeastCostScheduler())`. Each engine owns its scheduler instance and its selection state. When `max_retries` is enabled, the engine prefers an eligible agent the job has not tried before; if all eligible agents have been tried, it falls back to any currently eligible agent. Queue ordering comes from the selected scheduler's `queue_key`; adaptive queue keys are recalculated every `scheduler_refresh_interval_seconds`.
 
-For a custom policy, subclass `BaseScheduler`, implement `select_agent(job, available_agents, active_by_agent) -> Agent`, and optionally override `queue_key(job, sequence) -> tuple[int, int]`. Pass an instance as the keyword-only `scheduler` argument to `ExecutionEngine`. Return one of the supplied `available_agents`; the resource manager rejects an unavailable selection.
+For a custom policy, subclass `BaseScheduler`, implement `select_agent(job, available_agents, active_by_agent) -> Agent`, and optionally override `queue_key(job, sequence) -> tuple[int, int]`. For observed performance feedback, override `select_agent_with_metrics(..., performance)`; for time-sensitive queue ordering, override `queue_key_at(...)` and set `needs_queue_refresh` to `True`. Pass an instance as the keyword-only `scheduler` argument to `ExecutionEngine`. Return one of the supplied `available_agents`; the resource manager rejects an unavailable selection.
 
 ## 7. Resource management and agent health
 
@@ -279,8 +284,7 @@ For production adapters, log job ID, provider/model, attempt, duration, request 
 - Jobs, registry, health, quotas, and costs are process-local and not persisted or shared across multiple engine instances.
 - There is no distributed queue, multi-process coordination, web service, or TypeScript SDK.
 - There are no built-in provider integrations or first-class function/tool calling APIs.
-- `Job.deadline` is validated and stored but not acted on by scheduling.
-- `AgentSwarmConfig.default_max_retries` is currently not copied onto jobs; `Job.max_retries` controls retry behavior.
+- `Job.deadline` is used by the deadline and adaptive scheduling policies.
 - `AgentSwarmConfig.provider_options` is not currently consumed by `ExecutionEngine`.
 - The engine has no built-in logging/metrics integration; host applications own observability.
 - Resource usage and cost rely on estimates and provider-reported usage, so provider quota systems remain authoritative.

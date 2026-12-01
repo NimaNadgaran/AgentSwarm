@@ -1,10 +1,24 @@
 """Built-in job and agent scheduling policies."""
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from math import sqrt
 from typing import Mapping
 
 from agentswarm.core.agent import Agent
 from agentswarm.core.job import Job
+
+
+@dataclass(frozen=True, slots=True)
+class AgentPerformance:
+    attempts: int = 0
+    successes: int = 0
+    average_latency_seconds: float = 0.0
+
+    @property
+    def success_rate(self) -> float:
+        return (self.successes + 1) / (self.attempts + 2)
 
 
 class BaseScheduler(ABC):
@@ -13,6 +27,17 @@ class BaseScheduler(ABC):
     def queue_key(self, job: Job, sequence: int) -> tuple[int, int]:
         """Return a stable priority-queue key for a job."""
         return (0, sequence)
+
+    def queue_key_at(
+        self, job: Job, sequence: int, enqueued_at: float, now: float
+    ) -> tuple[int, int]:
+        """Return a possibly time-dependent queue key; override for aging."""
+        del enqueued_at, now
+        return self.queue_key(job, sequence)
+
+    @property
+    def needs_queue_refresh(self) -> bool:
+        return False
 
     @abstractmethod
     def select_agent(
@@ -23,6 +48,16 @@ class BaseScheduler(ABC):
     ) -> Agent:
         """Choose one eligible agent with remaining execution capacity."""
         raise NotImplementedError
+
+    def select_agent_with_metrics(
+        self,
+        job: Job,
+        available_agents: tuple[Agent, ...],
+        active_by_agent: Mapping[str, int],
+        performance: Mapping[str, AgentPerformance],
+    ) -> Agent:
+        del performance
+        return self.select_agent(job, available_agents, active_by_agent)
 
 
 class FIFOScheduler(BaseScheduler):
@@ -42,6 +77,15 @@ class PriorityScheduler(FIFOScheduler):
 
     def queue_key(self, job: Job, sequence: int) -> tuple[int, int]:
         return (-job.priority, sequence)
+
+
+class DeadlineScheduler(FIFOScheduler):
+    """Dispatch jobs by earliest deadline, then preserve submission order."""
+
+    def queue_key(self, job: Job, sequence: int) -> tuple[int, int]:
+        if job.deadline is None:
+            return (2**63 - 1, sequence)
+        return (int(job.deadline.timestamp() * 1_000_000), sequence)
 
 
 class RoundRobinScheduler(BaseScheduler):
@@ -150,6 +194,141 @@ class LeastCostScheduler(FIFOScheduler):
         )
 
 
+class PerformanceScheduler(FIFOScheduler):
+    """Prefer agents with stronger observed reliability and lower latency."""
+
+    def select_agent_with_metrics(
+        self,
+        job: Job,
+        available_agents: tuple[Agent, ...],
+        active_by_agent: Mapping[str, int],
+        performance: Mapping[str, AgentPerformance],
+    ) -> Agent:
+        del job
+        latencies = [
+            performance[agent.id].average_latency_seconds
+            for agent in available_agents
+            if performance.get(agent.id, AgentPerformance()).attempts
+        ]
+        baseline_latency = sum(latencies) / len(latencies) if latencies else 1.0
+        unexplored = tuple(
+            agent
+            for agent in available_agents
+            if performance.get(agent.id, AgentPerformance()).attempts == 0
+        )
+        if unexplored:
+            return min(
+                unexplored,
+                key=lambda agent: (
+                    active_by_agent.get(agent.id, 0),
+                    agent.id,
+                ),
+            )
+
+        def score(agent: Agent) -> tuple[float, float, int, str]:
+            stats = performance.get(agent.id, AgentPerformance())
+            confidence = stats.attempts / (stats.attempts + 5)
+            latency = (
+                stats.average_latency_seconds * confidence
+                + baseline_latency * (1 - confidence)
+            )
+            return (
+                -stats.success_rate,
+                latency,
+                active_by_agent.get(agent.id, 0),
+                agent.id,
+            )
+
+        return min(available_agents, key=score)
+
+
+class AdaptiveScheduler(BaseScheduler):
+    """Balance deadline urgency, aging, load, price, reliability, and weight."""
+
+    def __init__(self, *, priority_aging_seconds: float = 15.0) -> None:
+        if priority_aging_seconds <= 0:
+            raise ValueError("priority_aging_seconds must be greater than 0")
+        self.priority_aging_seconds = priority_aging_seconds
+
+    @property
+    def needs_queue_refresh(self) -> bool:
+        return True
+
+    def queue_key(self, job: Job, sequence: int) -> tuple[int, int]:
+        now = datetime.now(timezone.utc).timestamp()
+        return self.queue_key_at(job, sequence, now, now)
+
+    def queue_key_at(
+        self, job: Job, sequence: int, enqueued_at: float, now: float
+    ) -> tuple[int, int]:
+        waited = max(0.0, now - enqueued_at)
+        aging_boost = int(waited / self.priority_aging_seconds)
+        deadline_boost = 0
+        if job.deadline is not None:
+            seconds_until_deadline = (
+                job.deadline - datetime.now(timezone.utc)
+            ).total_seconds()
+            deadline_boost = max(0, min(100, int((60 - seconds_until_deadline) / 2)))
+        effective_priority = job.priority + aging_boost + deadline_boost
+        return (-effective_priority, sequence)
+
+    def select_agent(
+        self,
+        job: Job,
+        available_agents: tuple[Agent, ...],
+        active_by_agent: Mapping[str, int],
+    ) -> Agent:
+        del job
+        return min(
+            available_agents,
+            key=lambda agent: (
+                active_by_agent.get(agent.id, 0) / agent.max_concurrency,
+                agent.id,
+            ),
+        )
+
+    def select_agent_with_metrics(
+        self,
+        job: Job,
+        available_agents: tuple[Agent, ...],
+        active_by_agent: Mapping[str, int],
+        performance: Mapping[str, AgentPerformance],
+    ) -> Agent:
+        del job
+        costs = [
+            agent.cost_per_1k_tokens
+            for agent in available_agents
+            if agent.cost_per_1k_tokens is not None
+        ]
+        latencies = [
+            stats.average_latency_seconds
+            for agent in available_agents
+            if (stats := performance.get(agent.id)) is not None and stats.attempts
+        ]
+        max_cost = max(costs, default=1.0) or 1.0
+        max_latency = max(latencies, default=1.0) or 1.0
+
+        def score(agent: Agent) -> tuple[float, str]:
+            stats = performance.get(agent.id, AgentPerformance())
+            latency = (
+                stats.average_latency_seconds / max_latency
+                if stats.attempts
+                else 0.5
+            )
+            cost = (
+                agent.cost_per_1k_tokens / max_cost
+                if agent.cost_per_1k_tokens is not None
+                else 1.0
+            )
+            load = active_by_agent.get(agent.id, 0) / agent.max_concurrency
+            reliability = 1 - stats.success_rate
+            combined = 0.35 * load + 0.25 * cost + 0.25 * reliability + 0.15 * latency
+            exploration_bonus = 0.2 / sqrt(stats.attempts + 1)
+            return ((combined - exploration_bonus) / sqrt(agent.weight), agent.id)
+
+        return min(available_agents, key=score)
+
+
 class CapabilityMatchingScheduler(FIFOScheduler):
     """Prefer agents whose capabilities most closely match each job."""
 
@@ -173,19 +352,26 @@ class CapabilityMatchingScheduler(FIFOScheduler):
 _SCHEDULERS: dict[str, type[BaseScheduler]] = {
     "fifo": FIFOScheduler,
     "priority": PriorityScheduler,
+    "deadline": DeadlineScheduler,
     "round_robin": RoundRobinScheduler,
     "weighted_round_robin": WeightedRoundRobinScheduler,
     "least_loaded": LeastLoadedScheduler,
     "least_cost": LeastCostScheduler,
+    "performance": PerformanceScheduler,
+    "adaptive": AdaptiveScheduler,
     "capability": CapabilityMatchingScheduler,
 }
 
 
-def create_scheduler(name: str) -> BaseScheduler:
+def create_scheduler(
+    name: str, *, priority_aging_seconds: float = 15.0
+) -> BaseScheduler:
     """Create a built-in scheduler by its configuration name."""
     try:
         scheduler_type = _SCHEDULERS[name.strip().lower()]
     except KeyError:
         choices = ", ".join(sorted(_SCHEDULERS))
         raise ValueError(f"unknown scheduler {name!r}; choose from: {choices}") from None
+    if scheduler_type is AdaptiveScheduler:
+        return AdaptiveScheduler(priority_aging_seconds=priority_aging_seconds)
     return scheduler_type()
