@@ -38,6 +38,7 @@ Agent(
     model="model-name",
     name="worker-east",
     capabilities={"text", "summarize"},
+    weight=2,
     max_concurrency=3,
     requests_per_minute=60,
     tokens_per_minute=100_000,
@@ -55,6 +56,7 @@ Agent(
 | `id` | Stable identifier, generated as a UUID unless supplied. |
 | `name` | Optional human-readable label. |
 | `capabilities` | Set of strings an agent supports. All job requirements must be present. |
+| `weight` | Positive integer used by weighted round robin; defaults to `1`. |
 | `max_concurrency` | Maximum simultaneous calls for this agent unless changed by a live override. Defaults to `1`. |
 | `requests_per_minute` | Optional rolling 60-second request cap. |
 | `tokens_per_minute` | Optional rolling 60-second token cap. Jobs require a positive token estimate to use a token-limited agent. |
@@ -114,6 +116,39 @@ Valid state transitions are `PENDING -> QUEUED -> RUNNING`; a running job can be
 | `provider_options` | `{}` | Reserved for adapter configuration; the engine does not currently consume it. |
 
 `AgentSwarmConfig.from_env()` reads `AGENTSWARM_MAX_CONCURRENCY`, `AGENTSWARM_DEFAULT_MAX_RETRIES`, `AGENTSWARM_SCHEDULER_STRATEGY`, and `AGENTSWARM_HEALTH_CHECK_INTERVAL_SECONDS`. Explicit constructor arguments are often easier to validate in application configuration. Do not put secrets in environment values that may be logged.
+
+## Loading agent configurations from CSV
+
+Use `AgentRegistry.register_csv(path)` for a local file. For a browser upload, pass a decoded text stream such as `io.StringIO`; parse and validate the upload before you persist it. The import is atomic: if a row is invalid or any agent ID conflicts, none of the CSV rows are registered.
+
+```python
+from io import StringIO
+
+from agentswarm import AgentRegistry
+
+uploaded_text = """provider,model,name,capabilities,weight,max_concurrency,requests_per_minute,tokens_per_minute,cost_per_1k_tokens,cost_limit,enabled,config.base_url,credentials.api_key
+my-provider,model-a,worker-a,chat;tools,2,3,60,100000,0.002,5,true,https://api.example.invalid,read-from-secret-store
+"""
+
+registry = AgentRegistry()
+agents = registry.register_csv(StringIO(uploaded_text))
+```
+
+`load_agents_csv(source)` is also available when you want to inspect or transform the parsed agents before registering them. `source` may be a filesystem path or text stream. Headers are case-insensitive. Required and supported columns:
+
+| Column | Behavior |
+| --- | --- |
+| `provider` | Required. Must match a provider key given to `ExecutionEngine`. |
+| `id`, `model`, `name` | Optional identity/model fields. ID is generated if omitted. |
+| `capabilities` | Optional semicolon-separated values, for example `chat;tools`. |
+| `weight` | Optional positive integer for weighted round robin; defaults to `1`. |
+| `max_concurrency`, `requests_per_minute`, `tokens_per_minute` | Optional positive integer limits. |
+| `cost_per_1k_tokens`, `cost_limit` | Optional non-negative decimal values. |
+| `enabled` | Optional `true`/`false`, `yes`/`no`, or `1`/`0` value. |
+| `config.<key>` | Any number of adapter settings; values are passed to the adapter as strings. |
+| `credentials.<key>` | Any number of secret fields, such as `credentials.api_key`; values are strings. |
+
+The example at `examples/agents.example.csv` contains blank credential cells and placeholder endpoints. Keep real API keys in a protected upload flow or secret manager, restrict access to the uploaded file, and never commit real credentials. The CSV loader does not interpolate environment variables or create provider adapters. The engine can only schedule an imported agent when the corresponding adapter is registered under the same provider name.
 
 ### `ProviderResult`
 
@@ -183,17 +218,28 @@ Do not call `run()` when you need to keep accepting work afterward: it shuts dow
 
 ## 6. Scheduling
 
-`AgentSwarmConfig.scheduler_strategy` selects a built-in policy. The scheduler both supplies a queue key and selects one of the agents the resource manager has already deemed available.
+`AgentSwarmConfig.scheduler_strategy` selects a built-in policy. This lets each application choose its policy in code; each engine owns the selected scheduler instance and its state. The scheduler both supplies a queue key and selects one of the agents the resource manager has already deemed available.
 
 | Strategy | Queue order | Agent selection |
 | --- | --- | --- |
 | `fifo` | Submission order | Stable agent ID order. |
 | `priority` | Higher `Job.priority` first; submission order breaks ties. | Stable agent ID order. |
 | `round_robin` | Submission order | Rotates across available agents in stable ID order. |
+| `weighted_round_robin` | Submission order | Uses smooth weighted rotation; agents with larger `Agent.weight` receive proportionally more selections. |
 | `least_loaded` | Submission order | Lowest active/capacity ratio, then active count, then ID. |
+| `least_cost` | Submission order | Lowest configured token price, then least loaded. Unpriced agents are fallback candidates. |
 | `capability` | Submission order | Among capability-eligible agents, fewest extra capabilities, then load. |
 
 Capability filtering always happens before selection: every `job.requirements` item must be in `agent.capabilities`. The scheduler only chooses among agents with remaining concurrency, health, availability, request, token, and cost capacity.
+
+Choose an algorithm directly when building an engine:
+
+```python
+config = AgentSwarmConfig(scheduler_strategy="weighted_round_robin")
+engine = ExecutionEngine(registry, providers, config)
+```
+
+Alternatively, inject a scheduler class instance such as `LeastCostScheduler()` using `ExecutionEngine(..., scheduler=LeastCostScheduler())`. Each engine owns its scheduler instance and its selection state. Queue ordering comes from the selected scheduler's `queue_key`; built-ins other than `priority` retain FIFO job order.
 
 For a custom policy, subclass `BaseScheduler`, implement `select_agent(job, available_agents, active_by_agent) -> Agent`, and optionally override `queue_key(job, sequence) -> tuple[int, int]`. Pass an instance as the keyword-only `scheduler` argument to `ExecutionEngine`. Return one of the supplied `available_agents`; the resource manager rejects an unavailable selection.
 

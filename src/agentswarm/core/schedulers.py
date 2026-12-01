@@ -68,6 +68,45 @@ class RoundRobinScheduler(BaseScheduler):
         return selected
 
 
+class WeightedRoundRobinScheduler(BaseScheduler):
+    """Rotate across agents while assigning more turns to higher weights."""
+
+    def __init__(self) -> None:
+        self._current_weights: dict[str, int] = {}
+
+    def select_agent(
+        self,
+        job: Job,
+        available_agents: tuple[Agent, ...],
+        active_by_agent: Mapping[str, int],
+    ) -> Agent:
+        del job, active_by_agent
+        ordered = tuple(sorted(available_agents, key=lambda agent: agent.id))
+        available_ids = {agent.id for agent in ordered}
+        self._current_weights = {
+            agent_id: weight
+            for agent_id, weight in self._current_weights.items()
+            if agent_id in available_ids
+        }
+        total_weight = 0
+        selected: Agent | None = None
+        for agent in ordered:
+            self._current_weights[agent.id] = (
+                self._current_weights.get(agent.id, 0) + agent.weight
+            )
+            total_weight += agent.weight
+            if (
+                selected is None
+                or self._current_weights[agent.id]
+                > self._current_weights[selected.id]
+            ):
+                selected = agent
+        if selected is None:
+            raise ValueError("no available agents")
+        self._current_weights[selected.id] -= total_weight
+        return selected
+
+
 class LeastLoadedScheduler(FIFOScheduler):
     """Run jobs FIFO and choose the agent with the lowest capacity usage."""
 
@@ -80,6 +119,30 @@ class LeastLoadedScheduler(FIFOScheduler):
         return min(
             available_agents,
             key=lambda agent: (
+                active_by_agent.get(agent.id, 0) / agent.max_concurrency,
+                active_by_agent.get(agent.id, 0),
+                agent.id,
+            ),
+        )
+
+
+class LeastCostScheduler(FIFOScheduler):
+    """Prefer the lowest configured token price, then the least-loaded agent."""
+
+    def select_agent(
+        self,
+        job: Job,
+        available_agents: tuple[Agent, ...],
+        active_by_agent: Mapping[str, int],
+    ) -> Agent:
+        del job
+        return min(
+            available_agents,
+            key=lambda agent: (
+                agent.cost_per_1k_tokens is None,
+                agent.cost_per_1k_tokens
+                if agent.cost_per_1k_tokens is not None
+                else float("inf"),
                 active_by_agent.get(agent.id, 0) / agent.max_concurrency,
                 active_by_agent.get(agent.id, 0),
                 agent.id,
@@ -111,7 +174,9 @@ _SCHEDULERS: dict[str, type[BaseScheduler]] = {
     "fifo": FIFOScheduler,
     "priority": PriorityScheduler,
     "round_robin": RoundRobinScheduler,
+    "weighted_round_robin": WeightedRoundRobinScheduler,
     "least_loaded": LeastLoadedScheduler,
+    "least_cost": LeastCostScheduler,
     "capability": CapabilityMatchingScheduler,
 }
 

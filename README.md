@@ -68,7 +68,9 @@ The harness does not make API calls. Its optional `AGENTSWARM_AGENT_{1..5}_API_K
 
 ## Scheduling and resource controls
 
-Built-in scheduling strategies are `fifo`, `priority`, `round_robin`, `least_loaded`, and `capability`. The engine enforces global worker concurrency and each agent's effective concurrency, matches job requirements against agent capabilities, and manages request/token windows, estimated cost, health, and availability. API usage limits are configured on each `Agent`; token-limited work needs a positive `Job.estimated_tokens` estimate.
+Built-in scheduling strategies are `fifo`, `priority`, `round_robin`, `weighted_round_robin`, `least_loaded`, `least_cost`, and `capability`. Select one in code with `AgentSwarmConfig(scheduler_strategy="least_loaded")`, or inject a custom scheduler into the engine. The engine enforces global worker concurrency and each agent's effective concurrency, matches job requirements against agent capabilities, and manages request/token windows, estimated cost, health, and availability. API usage limits are configured on each `Agent`; token-limited work needs a positive `Job.estimated_tokens` estimate.
+
+Clients can load an attached CSV path or uploaded text stream with `AgentRegistry.register_csv(...)`; the loader validates the complete file before registering any agents. See [the example CSV](examples/agents.example.csv) and the CSV reference in [TUTORIAL.md](TUTORIAL.md#loading-agent-configurations-from-csv). CSV values populate agent settings and credentials; an installed provider adapter is still required for each `provider` value.
 
 See [TUTORIAL.md](TUTORIAL.md) for the API reference, lifecycle, provider and scheduler extension points, tool-calling guidance, logging, resource behavior, and current limitations.
 
@@ -78,14 +80,16 @@ See [TUTORIAL.md](TUTORIAL.md) for the API reference, lifecycle, provider and sc
 src/agentswarm/
   config.py                 framework configuration
   core/agent.py             agent resource model
+  core/agent_csv.py         CSV agent configuration loader
   core/job.py               job data and lifecycle transitions
   core/registry.py          thread-safe agent registry
   core/resources.py         capacity, rate, token, health, and cost management
   core/schedulers.py        built-in and pluggable scheduling policies
   core/engine.py            async queue, workers, retries, and cancellation
   providers/base.py         provider interface and normalized result
-examples/basic_execution.py  100 jobs across 30 agents
-tests/run_100_jobs.py         local 100-job resource-management run
+examples/basic_execution.py    100 jobs across 30 agents
+examples/agents.example.csv    sample agent configuration upload
+tests/run_100_jobs.py          local 100-job resource-management run
 ```
 
 ## Current limitations

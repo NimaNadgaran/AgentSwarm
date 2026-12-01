@@ -22,6 +22,7 @@ class Agent:
     enabled: bool = True
     config: Mapping[str, Any] = field(default_factory=dict)
     credentials: Mapping[str, str] = field(default_factory=dict, repr=False)
+    weight: int = 1
 
     def __post_init__(self) -> None:
         if not self.provider.strip():
@@ -30,6 +31,8 @@ class Agent:
             raise ValueError("id must not be empty")
         if self.max_concurrency < 1:
             raise ValueError("max_concurrency must be at least 1")
+        if self.weight < 1:
+            raise ValueError("weight must be at least 1")
         if self.requests_per_minute is not None and self.requests_per_minute < 1:
             raise ValueError("requests_per_minute must be at least 1")
         if self.tokens_per_minute is not None and self.tokens_per_minute < 1:
