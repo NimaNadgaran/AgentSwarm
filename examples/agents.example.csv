@@ -1,0 +1,3 @@
+provider,model,name,capabilities,weight,max_concurrency,requests_per_minute,tokens_per_minute,cost_per_1k_tokens,cost_limit,enabled,config.base_url,credentials.api_key
+my-provider,model-a,worker-a,"text;summary",2,3,60,100000,0.002,5,true,https://api.example.invalid,
+my-provider,model-b,worker-b,"text;summary",1,2,30,50000,0.001,3,true,https://api.example.invalid,
