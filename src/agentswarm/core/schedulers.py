@@ -59,6 +59,22 @@ class BaseScheduler(ABC):
         del performance
         return self.select_agent(job, available_agents, active_by_agent)
 
+    def explain_selection(
+        self,
+        job: Job,
+        available_agents: tuple[Agent, ...],
+        active_by_agent: Mapping[str, int],
+        selected: Agent,
+    ) -> str:
+        """Explain a selection without exposing job payloads or credentials."""
+        del job
+        active = active_by_agent.get(selected.id, 0)
+        return (
+            f"{type(self).__name__} selected {selected.id} from "
+            f"{len(available_agents)} eligible agents; {active}/"
+            f"{selected.max_concurrency} concurrency slots were occupied."
+        )
+
 
 class FIFOScheduler(BaseScheduler):
     """Run jobs FIFO and choose agents in stable identifier order."""

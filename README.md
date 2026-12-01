@@ -66,6 +66,14 @@ python tests/run_100_jobs.py
 
 The harness does not make API calls. Its optional `AGENTSWARM_AGENT_{1..5}_API_KEY`, `AGENTSWARM_AGENT_{1..5}_BASE_URL`, and `AGENTSWARM_AGENT_{1..5}_MODEL` environment variables only populate example agent configuration; connect a real adapter before expecting them to be used.
 
+See simulated jobs and agents update live in a terminal with:
+
+```shell
+python examples/live_monitor.py
+```
+
+`ExecutionEngine.snapshot()` returns JSON-ready, process-scoped metrics and job/agent data. `MonitoringHub.subscribe()` provides structured events for custom terminal or web frontends. Distributed deployments need an external collector to aggregate telemetry from multiple worker processes.
+
 ## Scheduling and resource controls
 
 Built-in scheduling strategies are `fifo`, `priority`, `deadline`, `round_robin`, `weighted_round_robin`, `least_loaded`, `least_cost`, `performance`, `adaptive`, and `capability`. Select one in code with `AgentSwarmConfig(scheduler_strategy="adaptive")`, or inject a custom scheduler into the engine. The adaptive strategy combines deadline urgency, priority aging, agent weight, current load, configured price, and observed latency/reliability. When retries are enabled, failed jobs try an untried eligible agent first. The engine enforces global worker concurrency and each agent's effective concurrency, matches job requirements against agent capabilities, and manages request/token windows, estimated cost, health, and availability. API usage limits are configured on each `Agent`; token-limited work needs a positive `Job.estimated_tokens` estimate.
@@ -90,6 +98,7 @@ src/agentswarm/
   core/job.py               job data and lifecycle transitions
   core/registry.py          thread-safe agent registry
   core/resources.py         capacity, rate, token, health, and cost management
+  core/monitoring.py        structured events, metrics snapshots, and live terminal dashboard
   core/reliability.py       retry backoff and circuit breakers
   core/storage.py           JobStore protocol, SQLite, and PostgreSQL stores
   core/schedulers.py        built-in and pluggable scheduling policies
@@ -98,6 +107,7 @@ tests/test_reliability.py     persistence, retries, leases, and competing engine
 tests/test_reliability_live.py independent worker processes, SQLite recovery, and idempotency
   providers/base.py         provider interface and normalized result
 examples/basic_execution.py    100 jobs across 30 agents
+examples/live_monitor.py       simulated workload with live terminal monitoring
 examples/agents.example.csv    sample agent configuration upload
 tests/run_100_jobs.py          local 100-job resource-management run
 ```
@@ -108,7 +118,7 @@ tests/run_100_jobs.py          local 100-job resource-management run
 - `AgentSwarmConfig.default_max_retries` supplies the retry count for jobs that leave `Job.max_retries` unset; set a job-specific value to override it.
 - `Job.deadline` must be timezone-aware and affects deadline/adaptive scheduling strategies.
 - `AgentSwarmConfig.provider_options` is a configuration container and is not currently passed to providers by the engine. Use `Agent.config` and `Agent.credentials` in adapters.
-- There is no built-in engine logger. Applications configure Python's standard `logging`; the sample harness logs to the console and `tests/run.log`.
+- Monitoring events use Python's standard logger `agentswarm.monitoring`; applications choose handlers and levels. The terminal dashboard is in-process. There is no HTTP server or web UI; frontends can consume `ExecutionEngine.snapshot()` and `MonitoringHub.subscribe()`.
 - Token and cost safeguards depend on estimates. Actual provider usage is reconciled after execution; estimates that are too low can result in usage exceeding a configured budget. In multi-machine deployments, API quotas and resource limits remain local to each engine unless coordinated by an external shared service.
 
 ## Development

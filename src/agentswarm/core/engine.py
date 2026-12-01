@@ -10,6 +10,7 @@ from uuid import uuid4
 from agentswarm.config import AgentSwarmConfig
 from agentswarm.core.agent import Agent
 from agentswarm.core.job import Job
+from agentswarm.core.monitoring import EngineSnapshot, MonitoringHub, watch_engine
 from agentswarm.core.registry import AgentRegistry
 from agentswarm.core.resources import ResourceLease, ResourceManager, ResourceSnapshot
 from agentswarm.core.reliability import CircuitBreaker, RetryPolicy
@@ -54,6 +55,7 @@ class ExecutionEngine:
         scheduler: BaseScheduler | None = None,
         job_store: JobStore | None = None,
         worker_id: str | None = None,
+        monitoring: MonitoringHub | None = None,
     ) -> None:
         self.registry = registry
         self.providers = dict(providers)
@@ -64,6 +66,7 @@ class ExecutionEngine:
         )
         self.job_store = job_store
         self.worker_id = worker_id or f"worker-{uuid4()}"
+        self.monitoring = monitoring or MonitoringHub()
         self.retry_policy = RetryPolicy(
             self.config.retry_initial_delay_seconds,
             self.config.retry_multiplier,
@@ -141,9 +144,11 @@ class ExecutionEngine:
                 job.state = JobState.PENDING
                 raise
             self._jobs[stored.id] = stored
+            self.monitoring.record("job.submitted", job=stored, message="Job accepted")
             return stored
         self._jobs[job.id] = job
         await self._enqueue(job)
+        self.monitoring.record("job.submitted", job=job, message="Job accepted")
         return job
 
     async def run(self, jobs: Iterable[Job]) -> tuple[Job, ...]:
@@ -195,6 +200,7 @@ class ExecutionEngine:
                 return False
             if job is not None and not job.state.is_terminal:
                 job.state = JobState.CANCELLED
+                self.monitoring.record("job.cancelled", job=job, message="Job cancellation requested")
             provider_task = self._provider_tasks.get(job_id)
             if provider_task is not None:
                 provider_task.cancel()
@@ -204,6 +210,7 @@ class ExecutionEngine:
             return False
 
         job.transition_to(JobState.CANCELLED)
+        self.monitoring.record("job.cancelled", job=job, message="Job cancelled")
         provider_task = self._provider_tasks.get(job_id)
         if provider_task is not None:
             provider_task.cancel()
@@ -264,21 +271,65 @@ class ExecutionEngine:
             return_exceptions=True,
         )
         for agent, healthy in zip(agents, checks):
+            previous = self.resource_manager.snapshot(agent).healthy
             await self.resource_manager.set_health(agent.id, healthy is True)
+            if previous != (healthy is True):
+                status = "healthy" if healthy is True else "unhealthy"
+                self.monitoring.record(
+                    f"agent.{status}",
+                    agent_id=agent.id,
+                    message=f"Agent health check reports {status}",
+                )
 
     async def set_agent_capacity(self, agent_id: str, capacity: int) -> None:
         """Change an agent's effective concurrency while the engine is running."""
         self.registry.get(agent_id)
         await self.resource_manager.set_capacity(agent_id, capacity)
+        self.monitoring.record(
+            "agent.capacity_changed",
+            agent_id=agent_id,
+            message=f"Effective concurrency capacity set to {capacity}",
+            details={"max_concurrency": capacity},
+        )
 
     async def set_agent_available(self, agent_id: str, available: bool) -> None:
         """Pause or resume an agent without removing its registration."""
         self.registry.get(agent_id)
         await self.resource_manager.set_available(agent_id, available)
+        status = "resumed" if available else "paused"
+        self.monitoring.record(
+            f"agent.{status}",
+            agent_id=agent_id,
+            message=f"Agent scheduling {status}",
+            details={"available": available},
+        )
 
     def resource_snapshot(self, agent_id: str) -> ResourceSnapshot:
         """Return current resource usage and health for an agent."""
         return self.resource_manager.snapshot(self.registry.get(agent_id))
+
+    def snapshot(self) -> EngineSnapshot:
+        """Return process-scoped telemetry for dashboards and frontend adapters."""
+        return self.monitoring.snapshot(
+            tuple(self.registry.list()),
+            self.resource_manager,
+            scheduler=type(self.scheduler).__name__,
+            worker_count=sum(not worker.done() for worker in self._workers),
+            worker_limit=self.config.max_concurrency,
+            queue_depth=self._queue.qsize(),
+            error_redactor=self._redact_sensitive,
+        )
+
+    async def watch_dashboard(
+        self, *, refresh_interval: float = 0.5, stream=None, stop_event: asyncio.Event | None = None
+    ) -> None:
+        """Run the built-in terminal dashboard until cancelled or stopped."""
+        await watch_engine(
+            self,
+            refresh_interval=refresh_interval,
+            stream=stream,
+            stop_event=stop_event,
+        )
 
     def get_job(self, job_id: str) -> Job:
         """Return a submitted job by identifier."""
@@ -349,6 +400,7 @@ class ExecutionEngine:
                             job.transition_to(JobState.FAILED, error=f"{type(error).__name__}: {error}")
                     if job.state is JobState.FAILED:
                         await self._persist_job(job)
+                    self._record_terminal(job)
             except asyncio.CancelledError:
                 raise
             finally:
@@ -413,6 +465,7 @@ class ExecutionEngine:
                         )
                 if self.job_store is not None and job.state.is_terminal:
                     await self._persist_job(job)
+                self._record_terminal(job)
                 if job.state.is_terminal:
                     self._attempted_agents.pop(job.id, None)
             finally:
@@ -428,6 +481,9 @@ class ExecutionEngine:
         self._attempted_agents.setdefault(job.id, set()).add(agent.id)
         job.transition_to(JobState.RUNNING)
         await self._persist_job(job)
+        self.monitoring.record(
+            "job.started", job=job, agent_id=agent.id, message="Provider execution started"
+        )
         result: ProviderResult | None = None
         attempt_started = perf_counter()
         succeeded = False
@@ -454,6 +510,13 @@ class ExecutionEngine:
                 job.transition_to(JobState.RETRYING, error=message)
                 job.assigned_agent_id = None
                 job.transition_to(JobState.QUEUED)
+                self.monitoring.record(
+                    "job.retry_scheduled",
+                    job=job,
+                    agent_id=agent.id,
+                    message="Provider attempt failed; retry scheduled",
+                    details={"attempt": job.attempt_count, "error_type": type(error).__name__},
+                )
                 if self.job_store is None:
                     retry_task = asyncio.create_task(
                         self._retry_after_delay(job),
@@ -471,9 +534,9 @@ class ExecutionEngine:
         finally:
             self._provider_tasks.pop(job.id, None)
             if not cancelled:
-                self._record_agent_attempt(
-                    agent.id, perf_counter() - attempt_started, succeeded
-                )
+                latency = perf_counter() - attempt_started
+                self._record_agent_attempt(agent.id, latency, succeeded)
+                self.monitoring.record_execution(agent.id, latency, succeeded)
             breaker = self._circuit_breakers.get(agent.id)
             if breaker is not None:
                 if succeeded:
@@ -528,6 +591,23 @@ class ExecutionEngine:
                     ),
                 )
                 if breaker.try_acquire():
+                    explanation = self.scheduler.explain_selection(
+                        current_job, choices, active, selected
+                    )
+                    self.monitoring.record_decision(
+                        job=current_job,
+                        scheduler=type(self.scheduler).__name__,
+                        selected_agent_id=selected.id,
+                        eligible_agent_ids=tuple(agent.id for agent in choices),
+                        explanation=explanation,
+                        signals={
+                            "active_jobs": active.get(selected.id, 0),
+                            "max_concurrency": selected.max_concurrency,
+                            "weight": selected.weight,
+                            "cost_per_1k_tokens": selected.cost_per_1k_tokens,
+                            "estimated_tokens": current_job.estimated_tokens,
+                        },
+                    )
                     return selected
                 choices = tuple(agent for agent in choices if agent.id != selected.id)
             raise NoEligibleAgentError(f"all eligible agent circuits are open for job {current_job.id}")
@@ -545,6 +625,26 @@ class ExecutionEngine:
             successes=previous.successes + int(succeeded),
             average_latency_seconds=average_latency,
         )
+
+    def _record_terminal(self, job: Job) -> None:
+        if job.state is JobState.SUCCEEDED:
+            self.monitoring.record("job.succeeded", job=job, message="Job completed successfully")
+        elif job.state is JobState.FAILED:
+            self.monitoring.record(
+                "job.failed",
+                job=job,
+                message=self._redact_sensitive(job.error or "Job failed"),
+            )
+        elif job.state is JobState.CANCELLED:
+            self.monitoring.record("job.cancelled", job=job, message="Job cancelled")
+
+    def _redact_sensitive(self, value: str) -> str:
+        redacted = value
+        for agent in self.registry.list():
+            for secret in agent.credentials.values():
+                if secret:
+                    redacted = redacted.replace(secret, "[REDACTED]")
+        return redacted
 
     async def _check_agent_health(self, agent: Agent) -> bool:
         provider = self.providers.get(agent.provider)

@@ -12,12 +12,15 @@ python -m venv .venv
 python -m pip install -e .
 python examples/basic_execution.py
 python tests/run_100_jobs.py
+python examples/live_monitor.py
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 The first example executes 100 jobs across 30 agents with a local demo adapter. The test harness executes 100 simple prompts across five local echo agents and logs to `tests/run.log`. It does not make network requests. Its example API environment variables do not activate an API provider.
 
 `tests/test_reliability_live.py` starts two independent worker processes against one temporary SQLite database. It exercises 60 durable submissions, an idempotent duplicate, recovery of an expired worker lease, and concurrent completion. PostgreSQL's adapter is not covered by a live database test unless you configure a PostgreSQL service separately.
+
+The live monitor example uses simulated providers and makes no network calls. It runs a small workload, updates an interactive terminal, and prints changed snapshots when stdout is redirected.
 
 ## 2. Architecture and code layout
 
@@ -269,9 +272,20 @@ These limits are in-memory safeguards rather than a distributed quota service. E
 
 ## 8. Logging and observability
 
-The engine currently does not emit its own log records and has no metrics exporter. Configure Python's standard `logging` in the host application. The sample `tests/run_100_jobs.py` configures a console handler and a UTF-8 file handler at `tests/run.log`, recording each job and per-agent snapshots. It opens the file in write mode, so each harness run replaces the previous log.
+Each engine exposes a `MonitoringHub` as `engine.monitoring`. It records bounded structured job events, provider-attempt metrics, and scheduler decisions. `engine.snapshot()` returns an immutable `EngineSnapshot` with queue/state counts, worker and agent capacity, free slots, health/availability, per-agent attempts and latency, total cost, recent jobs, and recent events. Call `snapshot.to_dict()` or `snapshot.to_json()` to feed a web UI or an external metrics exporter. `monitoring.subscribe(callback)` receives new `JobEvent` values; use the returned unsubscribe function to detach the listener. The hub retains a bounded event and job history, while attempt and terminal counters are cumulative for the process lifetime.
 
-For production adapters, log job ID, provider/model, attempt, duration, request ID, usage, and outcome. Avoid logging credentials, authorization headers, full sensitive prompts, or raw provider responses. Use structured fields or `LoggerAdapter` if the application needs searchable logs. Persist metrics externally if they must survive process exit.
+The built-in terminal UI uses only the standard library. Run `python examples/live_monitor.py` to watch a simulated workload, or start it beside your own asynchronous batch:
+
+```python
+dashboard = asyncio.create_task(engine.watch_dashboard(refresh_interval=0.5))
+try:
+    results = await engine.run(jobs)
+finally:
+    dashboard.cancel()
+    await asyncio.gather(dashboard, return_exceptions=True)
+```
+
+For a custom frontend, read `engine.snapshot()` periodically or subscribe to events and refresh snapshots as needed. Metrics and live capacity are process-scoped; a multi-worker dashboard needs an external collector/aggregation layer. There is no built-in HTTP server or web UI. Events use Python's standard `logging` logger `agentswarm.monitoring`, so the application controls log handlers and levels. Monitoring omits job payloads and redacts configured agent credential values from captured error text. Continue to avoid logging authorization headers, prompts, or raw provider responses in adapters. The sample `tests/run_100_jobs.py` separately writes its own console and file records to `tests/run.log`.
 
 ## 9. Reliability and distributed workers
 
@@ -355,9 +369,9 @@ The worker lease prevents two live workers from claiming the same job at once. A
 - Without a `JobStore`, jobs remain in process memory. SQLite supports same-host competing workers; PostgreSQL supports shared multi-machine workers.
 - Resource capacity, health, breaker state, API quotas, and cost accounting remain local to each engine. A distributed deployment requiring hard global limits needs those controls in its shared backend/provider gateway.
 - Execution is at-least-once when a worker crashes after a provider side effect but before saving the result. Use provider-supported idempotency keys for side-effecting calls.
-- There is no built-in Redis store adapter, web service, or TypeScript SDK. PostgreSQL is the built-in shared multi-machine store; other queue/database services require an application-provided `JobStore` implementation.
+- There is no built-in Redis store adapter, monitoring web service, or TypeScript SDK. PostgreSQL is the built-in shared multi-machine store; other queue/database services require an application-provided `JobStore` implementation.
 - There are no built-in provider integrations or first-class function/tool calling APIs.
 - `Job.deadline` is used by the deadline and adaptive scheduling policies.
 - `AgentSwarmConfig.provider_options` is not currently consumed by `ExecutionEngine`.
-- The engine has no built-in logging/metrics integration; host applications own observability.
+- Monitoring counters are in-memory and process-scoped; applications own persistence and cross-worker aggregation.
 - Resource usage and cost rely on estimates and provider-reported usage, so provider quota systems remain authoritative.

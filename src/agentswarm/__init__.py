@@ -5,6 +5,15 @@ from agentswarm.core.agent import Agent
 from agentswarm.core.agent_csv import load_agents_csv
 from agentswarm.core.engine import ExecutionEngine, NoEligibleAgentError
 from agentswarm.core.job import Job
+from agentswarm.core.monitoring import (
+    AgentTelemetry,
+    EngineSnapshot,
+    JobEvent,
+    JobTelemetry,
+    MonitoringHub,
+    render_dashboard,
+    watch_engine,
+)
 from agentswarm.core.registry import AgentRegistry
 from agentswarm.core.resources import (
     ResourceLease,
@@ -38,21 +47,26 @@ __all__ = [
     "AgentPerformance",
     "AgentRegistry",
     "AgentSwarmConfig",
+    "AgentTelemetry",
     "BaseScheduler",
     "BaseProvider",
     "CapabilityMatchingScheduler",
     "CircuitBreaker",
     "DeadlineScheduler",
     "ExecutionEngine",
+    "EngineSnapshot",
     "FIFOScheduler",
     "Job",
+    "JobEvent",
     "JobState",
+    "JobTelemetry",
     "JobStore",
     "LeastLoadedScheduler",
     "LeastCostScheduler",
     "load_agents_csv",
     "PerformanceScheduler",
     "NoEligibleAgentError",
+    "MonitoringHub",
     "PriorityScheduler",
     "ProviderResult",
     "PostgresJobStore",
@@ -65,4 +79,6 @@ __all__ = [
     "RoundRobinScheduler",
     "WeightedRoundRobinScheduler",
     "create_scheduler",
+    "render_dashboard",
+    "watch_engine",
 ]
