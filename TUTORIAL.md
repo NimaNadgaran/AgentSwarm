@@ -11,12 +11,12 @@ python -m venv .venv
 # Activate the virtual environment for your shell.
 python -m pip install -e .
 python examples/basic_execution.py
-python tests/run_100_jobs.py
+python examples/resource_management.py
 python examples/live_monitor.py
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-The first example executes 100 jobs across 30 agents with a local demo adapter. The test harness executes 100 simple prompts across five local echo agents and logs to `tests/run.log`. It does not make network requests. Its example API environment variables do not activate an API provider.
+The first example executes 100 jobs across 30 agents with a local demo adapter. The resource-management example executes 100 simple prompts across five local echo agents and logs to `var/log/100_jobs.log`. It does not make network requests. Its example API environment variables do not activate an API provider. Generated logs and local runtime data under `var/` are ignored by Git.
 
 `tests/test_reliability_live.py` starts two independent worker processes against one temporary SQLite database. It exercises 60 durable submissions, an idempotent duplicate, recovery of an expired worker lease, and concurrent completion. PostgreSQL's adapter is not covered by a live database test unless you configure a PostgreSQL service separately.
 
@@ -294,7 +294,7 @@ logging.basicConfig(level=logging.INFO)
 logging.getLogger("agentswarm.monitoring").setLevel(logging.WARNING)
 ```
 
-Monitoring omits job payloads and redacts configured agent credential values from captured error text. Continue to avoid logging authorization headers, prompts, or raw provider responses in adapters. `tests/test_monitoring.py` deliberately simulates a provider failure to verify failure metrics and credential redaction; it captures the expected `WARNING` with `assertLogs`, so a normal test run should not print `job.failed` to the PyCharm console. The sample `tests/run_100_jobs.py` separately writes its own console and file records to `tests/run.log`.
+Monitoring omits job payloads and redacts configured agent credential values from captured error text. Continue to avoid logging authorization headers, prompts, or raw provider responses in adapters. `tests/test_monitoring.py` deliberately simulates a provider failure to verify failure metrics and credential redaction; it captures the expected `WARNING` with `assertLogs`, so a normal test run should not print `job.failed` to the PyCharm console. The standalone resource-management example writes its own console and file records under `var/log/`.
 
 ## 9. Reliability and distributed workers
 

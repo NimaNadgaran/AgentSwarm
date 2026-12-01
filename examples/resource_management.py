@@ -3,18 +3,14 @@
 import asyncio
 import logging
 import os
-import sys
 from collections import Counter
 from pathlib import Path
-
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
 
 from agentswarm import Agent, AgentRegistry, AgentSwarmConfig, ExecutionEngine, Job
 from agentswarm.providers import BaseProvider, ProviderResult
 
 
-LOG_PATH = Path(__file__).with_name("run.log")
+LOG_PATH = Path(__file__).resolve().parents[1] / "var" / "log" / "100_jobs.log"
 
 
 class LocalTestProvider(BaseProvider):
@@ -38,6 +34,7 @@ class LocalTestProvider(BaseProvider):
 
 
 def configure_logging() -> logging.Logger:
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("agentswarm.manual_run")
     logger.setLevel(logging.INFO)
     logger.handlers.clear()
@@ -67,9 +64,7 @@ async def main() -> None:
             cost_per_1k_tokens=0.002,
             cost_limit=0.01,
             config={
-                "api_base_url": os.getenv(
-                    f"AGENTSWARM_AGENT_{number}_BASE_URL", ""
-                )
+                "api_base_url": os.getenv(f"AGENTSWARM_AGENT_{number}_BASE_URL", "")
             },
             credentials={
                 "api_key": os.getenv(f"AGENTSWARM_AGENT_{number}_API_KEY", "")

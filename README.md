@@ -58,10 +58,10 @@ After installation, run the 100-job/30-agent concurrency example:
 python examples/basic_execution.py
 ```
 
-The lightweight test harness submits 100 simple prompts to five local echo agents and writes detailed output to `tests/run.log`:
+The resource-management example submits 100 simple prompts to five local echo agents and writes detailed output to `var/log/100_jobs.log`:
 
 ```shell
-python tests/run_100_jobs.py
+python examples/resource_management.py
 ```
 
 The harness does not make API calls. Its optional `AGENTSWARM_AGENT_{1..5}_API_KEY`, `AGENTSWARM_AGENT_{1..5}_BASE_URL`, and `AGENTSWARM_AGENT_{1..5}_MODEL` environment variables only populate example agent configuration; connect a real adapter before expecting them to be used.
@@ -92,25 +92,14 @@ SQLite is a simple durable option for local and same-host multi-process workers.
 
 ```text
 src/agentswarm/
-  config.py                 framework configuration
-  core/agent.py             agent resource model
-  core/agent_csv.py         CSV agent configuration loader
-  core/job.py               job data and lifecycle transitions
-  core/registry.py          thread-safe agent registry
-  core/resources.py         capacity, rate, token, health, and cost management
-  core/monitoring.py        structured events, metrics snapshots, and live terminal dashboard
-  core/reliability.py       retry backoff and circuit breakers
-  core/storage.py           JobStore protocol, SQLite, and PostgreSQL stores
-  core/schedulers.py        built-in and pluggable scheduling policies
-  core/engine.py            async queue, durable workers, retries, and cancellation
-tests/test_reliability.py     persistence, retries, leases, and competing engines
-tests/test_reliability_live.py independent worker processes, SQLite recovery, and idempotency
-tests/test_monitoring.py      snapshots, terminal output, event logs, and credential redaction
-  providers/base.py         provider interface and normalized result
-examples/basic_execution.py    100 jobs across 30 agents
-examples/live_monitor.py       simulated workload with live terminal monitoring
-examples/agents.example.csv    sample agent configuration upload
-tests/run_100_jobs.py          local 100-job resource-management run
+  config.py                    framework configuration
+  core/                         agents, jobs, execution, scheduling, resources, storage, monitoring
+  providers/base.py             provider interface and normalized result
+examples/                       runnable examples and sample configuration
+tests/                          automated unit and integration tests
+docs/PROJECT_OVERVIEW.md         project goals and technical direction
+README.md                       quick start and project overview
+TUTORIAL.md                     engineer guide and API details
 ```
 
 ## Current limitations
