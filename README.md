@@ -1,43 +1,102 @@
 # AgentSwarm
 
-AgentSwarm is a provider-agnostic Python framework for registering execution
-agents and submitting work as jobs. It includes bounded asynchronous execution
-and pluggable scheduling policies.
+AgentSwarm is a small, provider-agnostic Python framework for scheduling asynchronous jobs across a set of configured agents. Its core provides agent registration, FIFO and priority queues, pluggable agent selection, bounded concurrent execution, retries, cancellation, health checks, and per-agent resource accounting.
 
-## Package layout
+The project is an embeddable execution library. It does not include hosted-provider adapters, a built-in tool/function registry, persistent storage, a distributed queue, or a service/API layer. Implement a `BaseProvider` adapter to connect it to an AI API or local model.
+
+## Requirements and install
+
+- Python 3.10 or newer
+- No runtime dependencies
+
+From the repository root:
+
+```shell
+python -m venv .venv
+# Activate the environment for your shell, then:
+python -m pip install -e .
+```
+
+## Quick start
+
+```python
+import asyncio
+
+from agentswarm import Agent, AgentRegistry, AgentSwarmConfig, ExecutionEngine, Job
+from agentswarm.providers import BaseProvider, ProviderResult
+
+
+class EchoProvider(BaseProvider):
+    async def execute(self, job: Job, agent: Agent) -> ProviderResult:
+        return ProviderResult(output={"echo": job.payload, "model": agent.model})
+
+
+async def main() -> None:
+    registry = AgentRegistry()
+    registry.register(
+        Agent(provider="echo", model="local", capabilities={"text"}, max_concurrency=2)
+    )
+    engine = ExecutionEngine(
+        registry,
+        {"echo": EchoProvider()},
+        AgentSwarmConfig(max_concurrency=4, scheduler_strategy="fifo"),
+    )
+    jobs = [Job(payload="hello", requirements={"text"}) for _ in range(5)]
+    completed = await engine.run(jobs)
+    for job in completed:
+        print(job.state.value, job.result.output if job.result else job.error)
+
+
+asyncio.run(main())
+```
+
+## Try the examples
+
+After installation, run the 100-job/30-agent concurrency example:
+
+```shell
+python examples/basic_execution.py
+```
+
+The lightweight test harness submits 100 simple prompts to five local echo agents and writes detailed output to `tests/run.log`:
+
+```shell
+python tests/run_100_jobs.py
+```
+
+The harness does not make API calls. Its optional `AGENTSWARM_AGENT_{1..5}_API_KEY`, `AGENTSWARM_AGENT_{1..5}_BASE_URL`, and `AGENTSWARM_AGENT_{1..5}_MODEL` environment variables only populate example agent configuration; connect a real adapter before expecting them to be used.
+
+## Scheduling and resource controls
+
+Built-in scheduling strategies are `fifo`, `priority`, `round_robin`, `least_loaded`, and `capability`. The engine enforces global worker concurrency and each agent's effective concurrency, matches job requirements against agent capabilities, and manages request/token windows, estimated cost, health, and availability. API usage limits are configured on each `Agent`; token-limited work needs a positive `Job.estimated_tokens` estimate.
+
+See [TUTORIAL.md](TUTORIAL.md) for the API reference, lifecycle, provider and scheduler extension points, tool-calling guidance, logging, resource behavior, and current limitations.
+
+## Package map
 
 ```text
 src/agentswarm/
-  core/
-    agent.py       execution resource model
-    job.py         work item and lifecycle transitions
-    registry.py    thread-safe agent registry
-    engine.py      async queue, workers, retries, and cancellation
-    schedulers.py  job ordering and agent selection policies
-    states.py      job states and allowed transitions
-  providers/
-    base.py        asynchronous provider contract and result type
-  config.py        framework settings and environment loading
+  config.py                 framework configuration
+  core/agent.py             agent resource model
+  core/job.py               job data and lifecycle transitions
+  core/registry.py          thread-safe agent registry
+  core/resources.py         capacity, rate, token, health, and cost management
+  core/schedulers.py        built-in and pluggable scheduling policies
+  core/engine.py            async queue, workers, retries, and cancellation
+  providers/base.py         provider interface and normalized result
+examples/basic_execution.py  100 jobs across 30 agents
+tests/run_100_jobs.py         local 100-job resource-management run
 ```
 
-Provider implementations subclass `BaseProvider` and implement
-`execute(job, agent)`. The engine applies capability matching before scheduling
-and enforces both the global concurrency setting and each agent's
-`max_concurrency`. `ResourceManager` also enforces per-minute request and token
-limits, tracks token-based costs, supports live capacity and availability
-changes, and uses provider health checks to keep unhealthy agents out of
-scheduling. Jobs sent to token-limited agents must set `estimated_tokens` so
-the engine can reserve budget before calling the provider.
+## Current limitations
 
-Built-in scheduler names are `fifo`, `priority`, `round_robin`, `least_loaded`,
-and `capability`. Custom policies subclass `BaseScheduler` and are passed to
-`ExecutionEngine`.
+- The engine does not persist jobs; jobs and metrics live in process memory.
+- `AgentSwarmConfig.default_max_retries` is configurable, but job retry behavior currently comes from each `Job.max_retries` value (default `0`). Set it on jobs when retrying is required.
+- `Job.deadline` is stored and validated as timezone-aware, but scheduling does not enforce it yet.
+- `AgentSwarmConfig.provider_options` is a configuration container and is not currently passed to providers by the engine. Use `Agent.config` and `Agent.credentials` in adapters.
+- There is no built-in engine logger. Applications configure Python's standard `logging`; the sample harness logs to the console and `tests/run.log`.
+- Token and cost safeguards depend on estimates. Actual provider usage is reconciled after execution; estimates that are too low can result in usage exceeding a configured budget.
 
-Run the 100-job, 30-agent example after installing the package with
-`pip install -e .`, then execute `python examples/basic_execution.py`.
+## Development
 
-Run `python tests/run_100_jobs.py` for a local 100-job run across five agents.
-It writes per-job and per-agent results to `tests/run.log`. Optional per-agent
-API settings can be supplied through `AGENTSWARM_AGENT_1_API_KEY`,
-`AGENTSWARM_AGENT_1_BASE_URL`, and `AGENTSWARM_AGENT_1_MODEL` (and similarly
-for agents 2 through 5); the local test provider does not make API calls.
+Run tests with `python -m pytest` when a test suite is added or available. Project configuration is in `pyproject.toml`; runtime dependencies are intentionally empty.

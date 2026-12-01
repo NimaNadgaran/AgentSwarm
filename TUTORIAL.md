@@ -1,0 +1,240 @@
+# AgentSwarm Engineer Tutorial
+
+This guide describes the repository as it is implemented today. AgentSwarm is an in-process Python library: applications define agents and provider adapters, submit `Job` objects, then inspect their states and results. It does not make provider-specific API calls on its own.
+
+## 1. Set up and run
+
+Use Python 3.10 or newer. The package has no runtime dependencies.
+
+```shell
+python -m venv .venv
+# Activate the virtual environment for your shell.
+python -m pip install -e .
+python examples/basic_execution.py
+python tests/run_100_jobs.py
+```
+
+The first example executes 100 jobs across 30 agents with a local demo adapter. The test harness executes 100 simple prompts across five local echo agents and logs to `tests/run.log`. It does not make network requests. Its example API environment variables do not activate an API provider.
+
+## 2. Architecture and code layout
+
+The main flow is:
+
+1. Build `Agent` resources and register them with `AgentRegistry`.
+2. Implement one or more `BaseProvider` adapters and map their provider names to instances.
+3. Create an `ExecutionEngine` with a config and optional scheduler.
+4. Submit `Job` objects. The engine queues them, matches capabilities, waits for resource availability, and runs provider calls in a bounded worker pool.
+5. Read each job's final state, result, error, assigned agent, attempts, and cost.
+
+The public API is re-exported from `agentswarm`. Implementation modules are under `src/agentswarm/core`, with the provider contract in `src/agentswarm/providers/base.py`. `AgentRegistry` is protected by a thread lock; job execution and resource coordination use `asyncio` primitives.
+
+## 3. Core models and attributes
+
+### `Agent`
+
+```python
+Agent(
+    provider="my-provider",
+    model="model-name",
+    name="worker-east",
+    capabilities={"text", "summarize"},
+    max_concurrency=3,
+    requests_per_minute=60,
+    tokens_per_minute=100_000,
+    cost_per_1k_tokens=0.002,
+    cost_limit=5.0,
+    config={"base_url": "https://provider.example"},
+    credentials={"api_key": "..."},
+)
+```
+
+| Attribute | Meaning |
+| --- | --- |
+| `provider` | Required key used to find the adapter in the engine's provider map. |
+| `model` | Optional adapter-specific model name. |
+| `id` | Stable identifier, generated as a UUID unless supplied. |
+| `name` | Optional human-readable label. |
+| `capabilities` | Set of strings an agent supports. All job requirements must be present. |
+| `max_concurrency` | Maximum simultaneous calls for this agent unless changed by a live override. Defaults to `1`. |
+| `requests_per_minute` | Optional rolling 60-second request cap. |
+| `tokens_per_minute` | Optional rolling 60-second token cap. Jobs require a positive token estimate to use a token-limited agent. |
+| `cost_per_1k_tokens` | Optional rate used to estimate and account for costs. |
+| `cost_limit` | Optional cumulative cost ceiling for this engine's in-memory accounting. |
+| `enabled` | Static on/off switch used by resource allocation. |
+| `config` | Non-secret adapter-specific settings. |
+| `credentials` | Secret adapter-specific settings; excluded from the dataclass representation, but still your responsibility to source and protect. |
+
+Limits must be positive when set; cost rates and budgets may be zero but not negative. `capabilities` is normalized to a `frozenset`.
+
+### `Job`
+
+```python
+Job(
+    payload={"text": "Summarize this"},
+    priority=10,
+    requirements={"text", "summarize"},
+    max_retries=2,
+    timeout_seconds=20,
+    estimated_tokens=800,
+    config={"temperature": 0},
+)
+```
+
+| Attribute | Meaning |
+| --- | --- |
+| `payload` | Arbitrary input interpreted by the selected provider. |
+| `id` | Generated UUID, or caller-supplied unique identifier. IDs must be unique within an engine. |
+| `priority` | Integer used by the priority scheduler; larger values run first. |
+| `requirements` | Capabilities that must be a subset of an eligible agent's capabilities. |
+| `deadline` | Optional timezone-aware datetime. Stored, but not currently enforced by the scheduler. |
+| `max_retries` | Number of additional provider attempts after the initial attempt. Defaults to `0`. |
+| `timeout_seconds` | Optional timeout for an individual provider attempt. |
+| `estimated_tokens` | Token reservation estimate; required and positive for token-limited agents. Use a realistic upper bound. |
+| `config` | Per-job options read by the adapter. |
+| `state` | Lifecycle state, initially `PENDING`. The engine updates it. |
+| `assigned_agent_id` | ID of the last agent assigned. Cleared between retry attempts. |
+| `attempt_count` | Number of attempts started. |
+| `result` | On success, the returned `ProviderResult` object. |
+| `cost` | Cost accounted for this job using observed usage or estimate fallback. |
+| `error` | Last provider/engine error message for failed or retrying work. |
+| `created_at`, `started_at`, `finished_at` | UTC lifecycle timestamps; `started_at` marks the first attempt. |
+
+Valid state transitions are `PENDING -> QUEUED -> RUNNING`; a running job can become `SUCCEEDED`, `FAILED`, `CANCELLED`, or `RETRYING`. Retrying jobs return to `QUEUED`. Success, failure, and cancellation are terminal. `transition_to` checks that transitions are valid, so application code should generally let the engine manage lifecycle state.
+
+### `AgentSwarmConfig`
+
+`AgentSwarmConfig` is immutable after construction:
+
+| Attribute | Default | Meaning |
+| --- | --- | --- |
+| `max_concurrency` | `16` | Number of engine worker tasks and global upper bound on provider calls. |
+| `default_max_retries` | `2` | Present in config but not currently applied to jobs. Set `Job.max_retries` explicitly. |
+| `scheduler_strategy` | `"fifo"` | Name of a built-in scheduler when no scheduler object is passed. |
+| `health_check_interval_seconds` | `30.0` | Time between background health-check sweeps. |
+| `provider_options` | `{}` | Reserved for adapter configuration; the engine does not currently consume it. |
+
+`AgentSwarmConfig.from_env()` reads `AGENTSWARM_MAX_CONCURRENCY`, `AGENTSWARM_DEFAULT_MAX_RETRIES`, `AGENTSWARM_SCHEDULER_STRATEGY`, and `AGENTSWARM_HEALTH_CHECK_INTERVAL_SECONDS`. Explicit constructor arguments are often easier to validate in application configuration. Do not put secrets in environment values that may be logged.
+
+### `ProviderResult`
+
+Provider adapters return `ProviderResult(output, usage={}, metadata={})`. `output` is the user-facing result. Put numeric usage values such as `input_tokens`, `output_tokens`, or `total_tokens` in `usage`; resource accounting uses `total_tokens`, or sums input and output counts. `metadata` can hold non-secret provider details such as a request ID or finish reason. If execution returns anything other than `ProviderResult`, the job fails with a type error.
+
+## 4. Providers and function/tool calling
+
+An adapter implements `execute(job, agent)` and may override `health_check(agent)`:
+
+```python
+from agentswarm import Agent, Job, ProviderResult
+from agentswarm.providers import BaseProvider
+
+
+class MyProvider(BaseProvider):
+    async def execute(self, job: Job, agent: Agent) -> ProviderResult:
+        # Translate job.payload/job.config and agent.model/config/credentials
+        # into your provider SDK call, then normalize the response.
+        response = await your_async_client.call(
+            model=agent.model,
+            input=job.payload,
+            api_key=agent.credentials["api_key"],
+        )
+        return ProviderResult(
+            output=response.output,
+            usage={"input_tokens": response.input_tokens,
+                   "output_tokens": response.output_tokens},
+            metadata={"request_id": response.request_id},
+        )
+
+    async def health_check(self, agent: Agent) -> bool:
+        return await your_async_client.is_ready(agent)
+```
+
+`your_async_client` above is a placeholder for a real SDK client. Register the adapter using the same provider key as the agents:
+
+```python
+engine = ExecutionEngine(registry, {"my-provider": MyProvider()}, config)
+```
+
+There is no built-in function/tool calling interface, tool schema, tool registry, or tool execution loop. For now, implement the provider's native tool loop inside `execute`, validate tool inputs and authorize side effects there, and return the final normalized output. Alternatively, model each tool action as a separate `Job` handled by a provider you control. Keep provider-specific response parsing inside adapters so the rest of the application consumes one `ProviderResult` shape.
+
+## 5. Submitting and managing work
+
+For finite batches, `run()` is the compact interface:
+
+```python
+jobs = [Job(payload={"text": text}, max_retries=2) for text in inputs]
+completed = await engine.run(jobs)
+```
+
+`run()` validates pending state and unique IDs, starts workers, submits the batch, waits for completion, then shuts the engine down. It returns the submitted jobs in input order. Individual provider errors are recorded on jobs; inspect `state` and `error` instead of expecting every provider failure to raise from `run()`.
+
+For incremental work, use the lifecycle explicitly:
+
+```python
+await engine.start()
+job = await engine.submit(Job(payload="hello"))
+await engine.join()
+print(engine.get_job(job.id).result)
+await engine.shutdown()
+```
+
+`join()` waits for queued jobs and their retries. `list_jobs()` returns submitted jobs in submission order. A job can be cancelled with `await engine.cancel_job(job_id)`; it returns `False` for unknown or terminal jobs and `True` if cancellation was requested. A timeout applies per attempt. Cancellation of an asyncio task is cooperative, so provider adapters should propagate cancellation and clean up resources in `finally` blocks.
+
+Do not call `run()` when you need to keep accepting work afterward: it shuts down the engine at the end. Create another engine or use the explicit `start`/`submit`/`join`/`shutdown` lifecycle for long-lived processing.
+
+## 6. Scheduling
+
+`AgentSwarmConfig.scheduler_strategy` selects a built-in policy. The scheduler both supplies a queue key and selects one of the agents the resource manager has already deemed available.
+
+| Strategy | Queue order | Agent selection |
+| --- | --- | --- |
+| `fifo` | Submission order | Stable agent ID order. |
+| `priority` | Higher `Job.priority` first; submission order breaks ties. | Stable agent ID order. |
+| `round_robin` | Submission order | Rotates across available agents in stable ID order. |
+| `least_loaded` | Submission order | Lowest active/capacity ratio, then active count, then ID. |
+| `capability` | Submission order | Among capability-eligible agents, fewest extra capabilities, then load. |
+
+Capability filtering always happens before selection: every `job.requirements` item must be in `agent.capabilities`. The scheduler only chooses among agents with remaining concurrency, health, availability, request, token, and cost capacity.
+
+For a custom policy, subclass `BaseScheduler`, implement `select_agent(job, available_agents, active_by_agent) -> Agent`, and optionally override `queue_key(job, sequence) -> tuple[int, int]`. Pass an instance as the keyword-only `scheduler` argument to `ExecutionEngine`. Return one of the supplied `available_agents`; the resource manager rejects an unavailable selection.
+
+## 7. Resource management and agent health
+
+- **Concurrency:** Global worker count is `AgentSwarmConfig.max_concurrency`; per-agent capacity is `Agent.max_concurrency`. Effective capacity is the lower bound when the engine is considering actual runnable work. `await engine.set_agent_capacity(agent_id, n)` changes an agent's live capacity override; values must be at least one.
+- **Availability:** Set `Agent.enabled=False` before execution to disable it, or use `await engine.set_agent_available(agent_id, False)` to pause/resume scheduling at runtime.
+- **Request limits:** `requests_per_minute` is enforced over a rolling 60-second window; jobs wait for an expired slot when capacity may become available.
+- **Token limits:** `tokens_per_minute` uses rolling estimated reservations and is reconciled with provider usage at completion. Jobs without a positive `estimated_tokens`, or estimates larger than an agent's full limit, cannot use that agent. If no eligible agent can ever fit the job, the job fails with a resource-limit error.
+- **Cost:** `cost_per_1k_tokens` converts reported token usage into cost; `cost_limit` limits cumulative per-agent cost accounted by this engine. Estimates reserve cost while calls are active, then actual reported usage (or estimate fallback) is accounted on release.
+- **Health:** `start()` runs initial health checks and starts a periodic health loop. An unhealthy agent is excluded from scheduling. Override `BaseProvider.health_check`; call `await engine.refresh_health()` to force a sweep.
+- **Inspection:** `engine.resource_snapshot(agent_id)` returns active jobs, effective concurrency, requests/tokens in the current minute, total cost, health, and availability.
+
+These limits are in-memory safeguards rather than a distributed quota service. Estimates should be conservative. If an adapter omits usage, accounting falls back to the job estimate; if actual usage exceeds the estimate, the difference is only known after the call and may exceed the budget or rolling token cap. A cost cap is therefore not a guarantee against provider-side overage when usage estimates/reports are inaccurate.
+
+## 8. Logging and observability
+
+The engine currently does not emit its own log records and has no metrics exporter. Configure Python's standard `logging` in the host application. The sample `tests/run_100_jobs.py` configures a console handler and a UTF-8 file handler at `tests/run.log`, recording each job and per-agent snapshots. It opens the file in write mode, so each harness run replaces the previous log.
+
+For production adapters, log job ID, provider/model, attempt, duration, request ID, usage, and outcome. Avoid logging credentials, authorization headers, full sensitive prompts, or raw provider responses. Use structured fields or `LoggerAdapter` if the application needs searchable logs. Persist metrics externally if they must survive process exit.
+
+## 9. Practical engineering guidance
+
+- Keep `provider` names stable and use exactly the same key in the provider mapping.
+- Give capabilities concise, consistent names; requirements are exact set membership, not fuzzy matching.
+- Choose global and per-agent concurrency based on provider quotas and adapter connection limits.
+- Provide conservative token estimates for every job routed to token-limited agents.
+- Set `max_retries` only for failures that are safe to repeat. Provider-side operations should use idempotency keys where possible because a timeout may happen after the provider performed the request.
+- Keep adapters asynchronous and use async clients. A synchronous/blocking SDK call blocks the event loop unless moved to a worker thread.
+- Treat `Agent.credentials` as secrets, load them from a secret manager or environment, and never include them in logs or `metadata`.
+- Define a timeout for provider calls when the service requires bounded latency, and make the adapter clean up correctly on timeout/cancellation.
+- Use `set_agent_available` for planned maintenance; use health checks for service readiness. These are separate signals.
+- Inspect final state for every job. `run()` completes the batch even when individual jobs fail.
+
+## 10. Current scope and limitations
+
+- Jobs, registry, health, quotas, and costs are process-local and not persisted or shared across multiple engine instances.
+- There is no distributed queue, multi-process coordination, web service, or TypeScript SDK.
+- There are no built-in provider integrations or first-class function/tool calling APIs.
+- `Job.deadline` is validated and stored but not acted on by scheduling.
+- `AgentSwarmConfig.default_max_retries` is currently not copied onto jobs; `Job.max_retries` controls retry behavior.
+- `AgentSwarmConfig.provider_options` is not currently consumed by `ExecutionEngine`.
+- The engine has no built-in logging/metrics integration; host applications own observability.
+- Resource usage and cost rely on estimates and provider-reported usage, so provider quota systems remain authoritative.
