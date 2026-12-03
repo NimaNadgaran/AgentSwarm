@@ -373,7 +373,15 @@ The worker lease prevents two live workers from claiming the same job at once. A
 - Use `set_agent_available` for planned maintenance; use health checks for service readiness. These are separate signals.
 - Inspect final state for every job. `run()` completes the batch even when individual jobs fail.
 
-## 11. Current scope and limitations
+## 11. Workflow example projects
+
+The project contains five longer simulated workflows and two optional hosted-provider workflows. Read [examples/USE_CASES.md](examples/USE_CASES.md) for all commands and expected behavior. The simulations cover retries and fallback, adaptive cost/performance selection, API rate limits, health checks, dynamic capacity and availability, SQLite restart recovery, multi-engine queue claims, idempotency, and monitoring dashboards.
+
+The CSV examples each load two configured agents and submit one small capability-targeted job per agent. Their API keys are not stored in the CSV files: set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in the environment before running. Append `--dry-run` to validate CSV parsing and agent assignment without making network calls. Live calls can be billed by the provider. Update CSV model names and rough cost estimates to match the models and pricing in your own account.
+
+Set `AGENTSWARM_DEMO_DELAY_SCALE=0.001` to run the five simulated workflows as quick smoke tests. This disables realistic pacing; use the default scale to watch their longer workflow and rate-limited behavior. Example databases are stored under `var/use_cases/` unless `AGENTSWARM_DEMO_DATA_DIR` points elsewhere.
+
+## 12. Current scope and limitations
 
 - Without a `JobStore`, jobs remain in process memory. SQLite supports same-host competing workers; PostgreSQL supports shared multi-machine workers.
 - Resource capacity, health, breaker state, API quotas, and cost accounting remain local to each engine. A distributed deployment requiring hard global limits needs those controls in its shared backend/provider gateway.

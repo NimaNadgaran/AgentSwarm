@@ -2,7 +2,7 @@
 
 AgentSwarm is a small, provider-agnostic Python framework for scheduling asynchronous jobs across configured agents. Its core provides agent registration, pluggable scheduling, bounded execution, retry/backoff policies, circuit breakers, cancellation, health checks, resource accounting, and an optional durable queue with worker leases.
 
-The project is an embeddable execution library. It does not include hosted-provider adapters, a built-in tool/function registry, or a service/API layer. Implement a `BaseProvider` adapter to connect it to an AI API or local model. Durable execution is opt-in through `JobStore`; standard-library SQLite supports restart recovery and competing processes on one host, while the optional PostgreSQL adapter supports workers on multiple machines.
+The core package is an embeddable execution library with no provider-specific runtime dependencies or service/API layer. Implement a `BaseProvider` adapter to connect it to an AI API or local model; `examples/real_agents/` includes opt-in OpenAI and Anthropic adapters for its CSV demonstrations. There is no built-in tool/function registry. Durable execution is opt-in through `JobStore`; standard-library SQLite supports restart recovery and competing processes on one host, while the optional PostgreSQL adapter supports workers on multiple machines.
 
 ## Requirements and install
 
@@ -74,6 +74,8 @@ python examples/live_monitor.py
 
 `ExecutionEngine.snapshot()` returns JSON-ready, process-scoped metrics and job/agent data. `MonitoringHub.subscribe()` provides structured events for custom terminal or web frontends. Distributed deployments need an external collector to aggregate telemetry from multiple worker processes.
 
+Seven longer workflow projects demonstrate retries and fallback, adaptive cost/performance scheduling, rate and capacity controls, restart recovery, multiple workers, and CSV-configured API agents. The generic CSV runner supports OpenAI Chat Completions-compatible gateways, OpenAI Responses, and Anthropic Messages; other protocols can be added with a `BaseProvider` adapter. See [the use-case guide](examples/USE_CASES.md) for configuration and credentials.
+
 ## Scheduling and resource controls
 
 Built-in scheduling strategies are `fifo`, `priority`, `deadline`, `round_robin`, `weighted_round_robin`, `least_loaded`, `least_cost`, `performance`, `adaptive`, and `capability`. Select one in code with `AgentSwarmConfig(scheduler_strategy="adaptive")`, or inject a custom scheduler into the engine. The adaptive strategy combines deadline urgency, priority aging, agent weight, current load, configured price, and observed latency/reliability. When retries are enabled, failed jobs try an untried eligible agent first. The engine enforces global worker concurrency and each agent's effective concurrency, matches job requirements against agent capabilities, and manages request/token windows, estimated cost, health, and availability. API usage limits are configured on each `Agent`; token-limited work needs a positive `Job.estimated_tokens` estimate.
@@ -96,6 +98,9 @@ src/agentswarm/
   core/                         agents, jobs, execution, scheduling, resources, storage, monitoring
   providers/base.py             provider interface and normalized result
 examples/                       runnable examples and sample configuration
+  use_cases/                    five simulated production workflows
+  real_agents/                  CSV-backed hosted provider workflows
+  USE_CASES.md                  use-case guide and API-key setup
 tests/                          automated unit and integration tests
 docs/PROJECT_OVERVIEW.md         project goals and technical direction
 README.md                       quick start and project overview

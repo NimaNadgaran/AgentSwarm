@@ -27,3 +27,4 @@ var/
 *.db
 *.db-*
 *.csv
+/tests
