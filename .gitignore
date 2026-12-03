@@ -26,4 +26,4 @@ var/
 *.sqlite3-*
 *.db
 *.db-*
-*.scv
+*.csv
