@@ -28,3 +28,9 @@ var/
 *.db-*
 *.csv
 /tests
+!/tests/
+/tests/*
+!/tests/alpha_test/
+/tests/alpha_test/*
+!/tests/alpha_test/test_provider_attachments.py
+!/tests/alpha_test/test_lease_ownership.py

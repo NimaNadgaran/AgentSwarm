@@ -170,20 +170,32 @@ class ResourceManager:
             return None
 
     async def release(
-        self, lease: ResourceLease, result: ProviderResult | None = None
+        self,
+        lease: ResourceLease,
+        result: ProviderResult | None = None,
+        *,
+        account_usage: bool = True,
     ) -> None:
         """Release a slot and reconcile reserved token and cost usage."""
         agent = lease.agent
         now = monotonic()
-        actual_tokens = self._result_tokens(result, lease.estimated_tokens)
-        actual_cost = self._estimate_cost(agent, actual_tokens)
+        actual_tokens = self._result_tokens(result, lease.estimated_tokens) if account_usage else 0
+        actual_cost = self._estimate_cost(agent, actual_tokens) if account_usage else 0.0
         async with self._condition:
             self._active[agent.id] = max(0, self._active[agent.id] - 1)
             events = self._tokens[agent.id]
             for index, (timestamp, reservation_id, _) in enumerate(events):
                 if reservation_id == lease.reservation_id:
-                    events[index] = (timestamp, reservation_id, actual_tokens)
+                    if account_usage:
+                        events[index] = (timestamp, reservation_id, actual_tokens)
+                    else:
+                        del events[index]
                     break
+            if not account_usage:
+                try:
+                    self._requests[agent.id].remove(lease.started_at)
+                except ValueError:
+                    pass
             self._reserved_cost[agent.id] = max(
                 0.0, self._reserved_cost[agent.id] - lease.estimated_cost
             )

@@ -421,6 +421,9 @@ class ExecutionEngine:
                 self.config.worker_lease_seconds,
             )
             if not alive:
+                provider_task = self._provider_tasks.get(job_id)
+                if provider_task is not None and not provider_task.done():
+                    provider_task.cancel()
                 return
 
     async def _persist_job(self, job: Job, *, available_at: float = 0.0) -> bool:
@@ -480,7 +483,12 @@ class ExecutionEngine:
         job.assigned_agent_id = agent.id
         self._attempted_agents.setdefault(job.id, set()).add(agent.id)
         job.transition_to(JobState.RUNNING)
-        await self._persist_job(job)
+        persisted = await self._persist_job(job)
+        if not persisted:
+            # A durable worker whose lease was lost must not start a provider call.
+            job.transition_to(JobState.CANCELLED)
+            await self.resource_manager.release(lease, None, account_usage=False)
+            return
         self.monitoring.record(
             "job.started", job=job, agent_id=agent.id, message="Provider execution started"
         )
