@@ -82,6 +82,8 @@ Built-in scheduling strategies are `fifo`, `priority`, `deadline`, `round_robin`
 
 Clients can load an attached CSV path or uploaded text stream with `AgentRegistry.register_csv(...)`; the loader validates the complete file before registering any agents. See [the example CSV](examples/agents.example.csv) and the CSV reference in [TUTORIAL.md](TUTORIAL.md#loading-agent-configurations-from-csv). CSV values populate agent settings and credentials; an installed provider adapter is still required for each `provider` value.
 
+The opt-in HTTP examples accept UTF-8 text attachments alongside a prompt. Pass attachment paths, inline text, or caller-prepared chunks in `Job.payload["attachments"]`; set `estimated_tokens` for the full request and optionally set an agent's `config.max_input_tokens` to enforce that model's input budget. See [the attachment and large-input guide](TUTORIAL.md#text-file-attachments-and-large-inputs). Binary files and provider-native file uploads require a custom `BaseProvider` adapter.
+
 See [TUTORIAL.md](TUTORIAL.md) for the API reference, lifecycle, provider and scheduler extension points, tool-calling guidance, logging, resource behavior, and current limitations.
 
 ## Durable and distributed execution

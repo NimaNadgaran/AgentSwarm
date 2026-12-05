@@ -166,6 +166,31 @@ The example at `examples/agents.example.csv` contains blank credential cells and
 
 Provider adapters return `ProviderResult(output, usage={}, metadata={})`. `output` is the user-facing result. Put numeric usage values such as `input_tokens`, `output_tokens`, or `total_tokens` in `usage`; resource accounting uses `total_tokens`, or sums input and output counts. `metadata` can hold non-secret provider details such as a request ID or finish reason. If execution returns anything other than `ProviderResult`, the job fails with a type error.
 
+### Text file attachments and large inputs
+
+The optional HTTP adapters in `examples/real_agents/providers.py` accept UTF-8 text attachments in addition to the prompt. An attachment may be a file path, inline text, or a list of chunks prepared by your application. For example, four chunks of about 500 tokens each can be passed as one attachment:
+
+```python
+Job(
+    payload={
+        "prompt": "Summarize the attached report and cite its chunk numbers.",
+        "instructions": "Be concise and flag uncertainty.",
+        "attachments": [{
+            "name": "report.txt",
+            "chunks": [chunk_1, chunk_2, chunk_3, chunk_4],
+        }],
+    },
+    # Include prompt, attachment, and expected output in the estimate.
+    estimated_tokens=2_200,
+)
+```
+
+The adapter labels chunks in the request, reads path attachments as UTF-8, and rejects unreadable or oversized attachments with a clear job error. Path and inline-text attachments are limited to 10 MB each by default; set the agent's `config.max_attachment_bytes` to change that limit. Text is included with the prompt in requests to OpenAI Responses, Chat Completions-compatible, and Anthropic Messages APIs. These examples do not upload binary files or call provider file-storage APIs; implement those provider-specific formats in a custom adapter.
+
+Large-input models can accept a larger input budget through the agent's adapter config. For example, set `config={"max_input_tokens": 200_000}` for a model whose documented input limit is 200,000 tokens. When this guard is configured, provide `Job.estimated_tokens`; the adapter rejects jobs whose request estimate exceeds the limit before making a request. This is a caller-supplied estimate, not an exact tokenizer measurement; include the prompt, attachment, and expected output and leave headroom. The guard therefore errs on the safe side near a model's context limit. The estimate also drives `tokens_per_minute` reservations and cost accounting. Provider-reported usage is reconciled after completion.
+
+If an input does not fit a model's context, split the source into smaller chunks and submit separate jobs (or use a map/reduce workflow that summarizes chunks before a final synthesis job). Provider HTTP 413 errors are reported as oversized requests, 429 errors as rate limits, timeouts and invalid JSON responses are surfaced as job errors, and `ExecutionEngine.run()` still returns completed jobs for inspection through their `state` and `error` fields. Respect retry/backoff settings for transient failures; repeatedly retrying a request that exceeds the context limit will not make it fit.
+
 ## 4. Providers and function/tool calling
 
 An adapter implements `execute(job, agent)` and may override `health_check(agent)`:

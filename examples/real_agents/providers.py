@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from collections.abc import Mapping
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -11,15 +12,85 @@ from agentswarm import Agent, Job, ProviderResult
 from agentswarm.providers import BaseProvider
 
 
-def _prompt(job: Job) -> tuple[str, str]:
+def _prompt(job: Job, agent: Agent) -> tuple[str, str]:
     payload = job.payload
     if isinstance(payload, Mapping):
         prompt = payload.get("prompt", payload.get("task", ""))
         instructions = payload.get("instructions", "Answer in one concise sentence.")
+        attachments = payload.get("attachments", ())
     else:
         prompt = payload
         instructions = "Answer in one concise sentence."
-    return str(prompt), str(instructions)
+        attachments = ()
+
+    if isinstance(attachments, (str, bytes, Mapping)) or not isinstance(
+        attachments, (list, tuple)
+    ):
+        raise ValueError("payload.attachments must be a list of text attachments")
+    max_input_tokens = agent.config.get("max_input_tokens")
+    if max_input_tokens is not None:
+        try:
+            max_input_tokens = int(max_input_tokens)
+        except (TypeError, ValueError):
+            raise ValueError("agent config.max_input_tokens must be a positive integer") from None
+        if max_input_tokens < 1:
+            raise ValueError("agent config.max_input_tokens must be a positive integer")
+        if job.estimated_tokens is None:
+            raise ValueError(
+                "job.estimated_tokens is required when agent config.max_input_tokens is set"
+            )
+        if job.estimated_tokens > max_input_tokens:
+            raise ValueError(
+                f"estimated request ({job.estimated_tokens} tokens) exceeds this agent's "
+                f"max_input_tokens ({max_input_tokens}); split the attachment into smaller jobs"
+            )
+
+    sections = [str(prompt)]
+    max_bytes = int(agent.config.get("max_attachment_bytes", 10_000_000))
+    if max_bytes < 1:
+        raise ValueError("agent config.max_attachment_bytes must be positive")
+    for index, attachment in enumerate(attachments, start=1):
+        if isinstance(attachment, str):
+            attachment = {"path": attachment}
+        if not isinstance(attachment, Mapping):
+            raise ValueError(f"attachment {index} must be a path or an object")
+        name = str(attachment.get("name", f"attachment-{index}.txt"))
+        chunks = attachment.get("chunks")
+        if chunks is not None:
+            if not isinstance(chunks, (list, tuple)) or not all(
+                isinstance(chunk, str) for chunk in chunks
+            ):
+                raise ValueError(f"attachment {name!r} chunks must be a list of strings")
+            text = "\n\n".join(
+                f"[chunk {chunk_index}/{len(chunks)}]\n{chunk}"
+                for chunk_index, chunk in enumerate(chunks, start=1)
+            )
+        elif "text" in attachment:
+            text = attachment["text"]
+            if not isinstance(text, str):
+                raise ValueError(f"attachment {name!r} text must be a string")
+        elif "path" in attachment:
+            path = Path(str(attachment["path"]))
+            try:
+                if path.stat().st_size > max_bytes:
+                    raise ValueError(
+                        f"attachment {name!r} exceeds max_attachment_bytes ({max_bytes})"
+                    )
+                text = path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                raise ValueError(f"attachment file not found: {path}") from None
+            except UnicodeDecodeError:
+                raise ValueError(f"attachment file is not UTF-8 text: {path}") from None
+            except OSError as error:
+                raise ValueError(
+                    f"could not read attachment {path} ({type(error).__name__})"
+                ) from None
+        else:
+            raise ValueError(f"attachment {name!r} must include path, text, or chunks")
+        if len(text.encode("utf-8")) > max_bytes:
+            raise ValueError(f"attachment {name!r} exceeds max_attachment_bytes ({max_bytes})")
+        sections.append(f"\n\n--- Attachment: {name} ---\n{text}")
+    return "".join(sections), str(instructions)
 
 
 def _post_json(url: str, headers: Mapping[str, str], body: Mapping, timeout: float) -> dict:
@@ -33,13 +104,23 @@ def _post_json(url: str, headers: Mapping[str, str], body: Mapping, timeout: flo
         with urlopen(request, timeout=timeout) as response:
             result = json.loads(response.read().decode("utf-8"))
     except HTTPError as error:
-        raise RuntimeError(f"provider returned HTTP {error.code}") from None
+        if error.code == 413:
+            detail = "request is too large; split the attachment into smaller jobs"
+        elif error.code == 429:
+            detail = "rate limit reached; retry after the provider's cooldown"
+        elif error.code in (400, 422):
+            detail = "provider rejected the request; check model limits and request format"
+        else:
+            detail = "provider request failed"
+        raise RuntimeError(f"{detail} (HTTP {error.code})") from None
     except URLError as error:
         raise RuntimeError(
             f"provider connection failed ({type(error.reason).__name__})"
         ) from None
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise RuntimeError("provider returned an invalid JSON response") from None
+    except TimeoutError:
+        raise RuntimeError("provider request timed out") from None
     if not isinstance(result, dict):
         raise RuntimeError("provider returned a non-object JSON response")
     return result
@@ -52,7 +133,7 @@ class OpenAIResponsesProvider(BaseProvider):
     @staticmethod
     def _execute_sync(job: Job, agent: Agent) -> ProviderResult:
         api_key = _api_key(agent)
-        prompt, instructions = _prompt(job)
+        prompt, instructions = _prompt(job, agent)
         base_url = str(agent.config.get("base_url", "https://api.openai.com/v1"))
         body = {
             "model": agent.model,
@@ -102,7 +183,7 @@ class OpenAIChatCompletionsProvider(BaseProvider):
     def _execute_sync(job: Job, agent: Agent) -> ProviderResult:
         config = agent.config
         api_key = _api_key(agent)
-        prompt, instructions = _prompt(job)
+        prompt, instructions = _prompt(job, agent)
         base_url = str(config.get("base_url", "https://api.openai.com/v1"))
         path = str(config.get("endpoint_path", "/chat/completions"))
         if not path.startswith("/"):
@@ -208,7 +289,7 @@ class AnthropicMessagesProvider(BaseProvider):
     @staticmethod
     def _execute_sync(job: Job, agent: Agent) -> ProviderResult:
         api_key = _api_key(agent)
-        prompt, instructions = _prompt(job)
+        prompt, instructions = _prompt(job, agent)
         base_url = str(agent.config.get("base_url", "https://api.anthropic.com/v1"))
         body = {
             "model": agent.model,
